@@ -16,73 +16,63 @@ import { readAgySettings } from "./agy-runner.mjs";
 /**
  * Fallback per agent seat. `backend` names the transport to retry on, so a
  * seat can fall across backends; `agent` swaps the whole agent file, which
- * carries model, variant and system prompt together; `model` overrides just
- * the model on the current agent.
+ * carries model, variant and system prompt together. `model` and `effort`
+ * override those settings on the selected agent.
  *
- * `handoff` means the plugin cannot run this fallback itself and must hand it
- * back to the orchestrator. Claude Code's own subscription is the only route
- * to Sonnet here (opencode has no Anthropic credential), and a detached worker
- * cannot spawn a Claude Code subagent.
+ * `handoff` asks the orchestrator to run the fallback, such as launching a
+ * Claude Code subagent for a detached worker.
+ *
+ * The default routes use the user's ChatGPT Plus and agy plans. The short
+ * read-only seats use Astra and long coder turns use agy. Each default
+ * fallback crosses providers and all default routes are subscription-backed.
  */
 export const FALLBACKS = {
-  // gemini through agy is coder's primary now (see SEAT_DEFAULTS below), on an
-  // account that is paid for. muse spark via opencode's own router is the
-  // fallback: it survives an agy outage or quota exhaustion even though it is
-  // the seat that used to be primary.
-  coder: { backend: "opencode", model: "openrouter/meta/muse-spark-1.3-contributor" },
+  coder: { backend: "codex", model: "gpt-6.2-sol", effort: "high" },
   // "build" is opencode's built-in write agent, not the coder seat: it carries
   // none of coder.md's model, variant, temperature, or system prompt. It is mapped
   // here only so a dispatch that reached build anyway still falls back somewhere
   // sane. Do not treat build and coder as interchangeable.
   build: { backend: "agy", model: "gemini-4-hydrogen-high" },
 
-  // reviewer and adversary run on agy by default (SEAT_DEFAULTS). When agy is
-  // down or its quota is spent, reviewer hands back to a Sonnet subagent and
-  // adversary crosses to opencode, where adversary-fallback.md carries a
-  // different model (Kimi K3.1 Pro via OpenRouter) with the adversary prompt.
-  reviewer: { handoff: "claude-subagent", model: "sonnet" },
-  adversary: { backend: "opencode", agent: "adversary-fallback" },
-};
-
-/**
- * Primary backend + model for a seat when the caller pins neither. Only seats
- * that need to leave opencode's own default transport belong here; everything
- * else resolves through OPENCODE_BACKEND / resolveBackendName() as before.
- */
-export const SEAT_DEFAULTS = {
-  // agy/gemini is the paid, durable route; see the note on FALLBACKS.coder
-  // for what it falls back to when agy cannot be reached.
-  //
-  // The account's Google plan covers only the Gemini 4 Hydrogen family. Neon,
-  // Carbon and the Claude models need a paid Google AI Pro or Ultra plan, and
-  // `--model` rejects them as unknown until the plan includes them. The coder
-  // runs at high (agy's default effort, about half the wall time of xhigh);
-  // the read-only seats run at xhigh because their output is short and the
-  // judgment is the product. Both read-only seats map to agy's plan mode.
-  coder: { backend: "agy", model: "gemini-4-hydrogen-high" },
   reviewer: { backend: "agy", model: "gemini-4-hydrogen-xhigh" },
   adversary: { backend: "agy", model: "gemini-4-hydrogen-xhigh" },
 };
 
 /**
- * Backend + model for a standalone read-only command (review, adversarial
- * review). These take no --backend flag, so an OPENCODE_BACKEND set in the
- * environment is the explicit choice and wins; the agent file then picks the
- * model on opencode, or AGY_MODEL on agy. Otherwise the seat default applies.
+ * Default backend, model, and effort for each seat. Under the user's ChatGPT
+ * Plus plan, short read-only turns use the expensive Astra model and long
+ * coder turns stay on agy. Each fallback crosses providers, and all default
+ * routes avoid metered billing.
+ *
+ * agy pins Hydrogen because the account's Google plan includes no other
+ * Gemini 4 model: Neon and Carbon need a paid Google AI Pro or Ultra plan, and
+ * `--model` rejects them as unknown. agy encodes effort in the model id, so
+ * agy routes never set `effort`; codex takes it separately.
+ */
+export const SEAT_DEFAULTS = {
+  coder: { backend: "agy", model: "gemini-4-hydrogen-high" },
+  reviewer: { backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" },
+  adversary: { backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" },
+};
+
+/**
+ * Backend, model, and effort for standalone review and adversarial review.
+ * An OPENCODE_BACKEND set in the environment leaves the model and effort to
+ * that backend's configuration. Otherwise the seat default applies.
  * @param {string} agent
- * @returns {{backend: string|undefined, model: string|undefined}}
+ * @returns {{backend: string|undefined, model: string|undefined, effort: string|undefined}}
  */
 export function resolveCommandRoute(agent) {
   const envBackend = process.env.OPENCODE_BACKEND;
-  if (envBackend) return { backend: envBackend, model: undefined };
+  if (envBackend) return { backend: envBackend, model: undefined, effort: undefined };
   const seat = resolveSeatDefault(agent);
-  return { backend: seat?.backend, model: seat?.model };
+  return { backend: seat?.backend, model: seat?.model, effort: seat?.effort };
 }
 
 /**
  * Look up the fallback for an agent seat.
  * @param {string|undefined} agent
- * @returns {{backend?: string, agent?: string, model?: string, handoff?: string}|null}
+ * @returns {{backend?: string, agent?: string, model?: string, effort?: string, handoff?: string}|null}
  */
 export function resolveFallback(agent) {
   if (!agent) return null;
@@ -93,7 +83,7 @@ export function resolveFallback(agent) {
  * Look up the seat default for an agent, honored only when the caller did not
  * pin a backend explicitly.
  * @param {string|undefined} agent
- * @returns {{backend: string, model?: string}|null}
+ * @returns {{backend: string, model?: string, effort?: string}|null}
  */
 export function resolveSeatDefault(agent) {
   if (!agent) return null;
@@ -115,6 +105,9 @@ const TRANSPORT_PATTERNS = [
   /returned\s+(401|403|404|408|409|410|429|5\d\d)\b/,
   /\b(401|403|429|500|502|503|504)\b.*\b(unauthorized|forbidden|rate|quota|overloaded|unavailable|internal)\b/i,
   /rate[\s_-]?limit/i,
+  // Codex's ChatGPT plan message ("You've hit your usage limit ...").
+  // The wording is unverified until captured in a live run.
+  /usage limit/i,
   /\bquota\b/i,
   // HTTP 429's reason phrase. The AI SDK's AI_APICallError carries only the
   // status text, so synthetic's 429 arrives as "Too Many Requests" with no code.
@@ -122,8 +115,6 @@ const TRANSPORT_PATTERNS = [
   /overloaded/i,
   /model[^.]{0,40}\b(not found|unavailable|unsupported|not supported|does not exist|unknown)\b/i,
   /no such model/i,
-  // TODO: add Codex CLI specific quota/rate-limit error phrasing once captured from a live run
-  // (generic rate-limit / quota / 429 / too-many-requests patterns above already match standard wording).
   // retired model: the provider reports end-of-life and refuses to serve it
   /end of life/i,
   /no longer available/i,
@@ -143,6 +134,7 @@ const TRANSPORT_PATTERNS = [
 // than to the connection.
 const EXHAUSTION_PATTERNS = [
   /rate[\s_-]?limit/i,
+  /usage limit/i,
   /\bquota\b/i,
   /\b429\b/,
   /returned\s+429\b/,
@@ -214,8 +206,9 @@ export function fallbackBlockedReason(fb) {
  *
  * @param {object} opts
  * @param {string} opts.agent - agent seat name
- * @param {(sel: {agent: string, model?: string, backend?: string}, ctx?: any) => Promise<{text: string, value: any}>} opts.attempt
+ * @param {(sel: {agent: string, model?: string, effort?: string, backend?: string}, ctx?: any) => Promise<{text: string, value: any}>} opts.attempt
  * @param {string} [opts.model] - primary model override
+ * @param {string} [opts.effort] - primary reasoning effort override
  * @param {string} [opts.backend] - primary backend name (defaults to OPENCODE_BACKEND or "opencode")
  * @param {(backend: string) => Promise<any>} [opts.connect] - connects and creates session for the given backend
  * @param {(msg: string) => void} [opts.log]
@@ -225,12 +218,13 @@ export async function runWithFallback({
   agent,
   attempt,
   model,
+  effort,
   backend,
   connect,
   log = () => {},
 }) {
   const primaryBackend = backend ?? process.env.OPENCODE_BACKEND ?? "opencode";
-  const primary = { agent, model, backend: primaryBackend };
+  const primary = { agent, model, effort, backend: primaryBackend };
   let firstError;
 
   try {
@@ -272,6 +266,7 @@ export async function runWithFallback({
 
   const fallbackBackend = fb.backend ?? primaryBackend;
   const fallbackModel = fb.model ?? (fallbackBackend === primaryBackend ? model : undefined);
+  const fallbackEffort = fb.effort ?? (fallbackBackend === primaryBackend ? effort : undefined);
 
   // A fallback that lands on the same backend and model the primary just used
   // is not a fallback. It draws on the same allowance and fails the same way,
@@ -280,11 +275,12 @@ export async function runWithFallback({
   // identical "Individual quota reached". Only refuse for exhaustion, because
   // a socket blip on the same target really is worth one retry. An `agent`
   // swap is always allowed through: it carries a different model with it.
+  // Same precedence as the runners: an explicit model beats the env default.
   const primaryModel =
     primaryBackend === "agy"
-      ? process.env.AGY_MODEL || model
+      ? model || process.env.AGY_MODEL
       : primaryBackend === "codex"
-        ? process.env.CODEX_MODEL || model
+        ? model || process.env.CODEX_MODEL
         : model;
   if (
     !fb.agent &&
@@ -318,7 +314,7 @@ export async function runWithFallback({
       fallbackCtx = await connect(fallbackBackend);
     }
     const res = await attempt(
-      { agent: fb.agent ?? agent, model: fallbackModel, backend: fallbackBackend },
+      { agent: fb.agent ?? agent, model: fallbackModel, effort: fallbackEffort, backend: fallbackBackend },
       fallbackCtx,
     );
     if (!isEmptyResult(res?.text)) {

@@ -1,10 +1,11 @@
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import {
   FALLBACKS,
+  SEAT_DEFAULTS,
   resolveFallback,
   resolveSeatDefault,
   resolveCommandRoute,
@@ -24,36 +25,52 @@ import {
   __test,
 } from "../plugins/opencode/scripts/lib/opencode-server.mjs";
 
+const originalHome = process.env.HOME;
+let fakeHome;
+before(() => {
+  fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-fallback-test-"));
+  const settingsDir = path.join(fakeHome, ".gemini", "antigravity-cli");
+  fs.mkdirSync(settingsDir, { recursive: true });
+  fs.writeFileSync(path.join(settingsDir, "settings.json"), JSON.stringify({
+    permissions: { deny: ["command(sudo)"] },
+  }));
+  process.env.HOME = fakeHome;
+});
+
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  fs.rmSync(fakeHome, { recursive: true, force: true });
+});
+
 test("every seat the user configured has a fallback", () => {
-  assert.equal(FALLBACKS.coder.backend, "opencode");
-  assert.equal(FALLBACKS.coder.model, "openrouter/meta/muse-spark-1.3-contributor");
-  assert.equal(FALLBACKS.reviewer.handoff, "claude-subagent");
-  assert.equal(FALLBACKS.reviewer.model, "sonnet");
-  assert.equal(FALLBACKS.adversary.agent, "adversary-fallback");
+  assert.deepEqual(FALLBACKS.coder, { backend: "codex", model: "gpt-6.2-sol", effort: "high" });
+  for (const seat of ["reviewer", "adversary"]) {
+    assert.deepEqual(FALLBACKS[seat], { backend: "agy", model: "gemini-4-hydrogen-xhigh" });
+  }
 });
 
 test("build keeps its own agy fallback, independent of coder's", () => {
-  assert.equal(FALLBACKS.build.backend, "agy");
-  assert.equal(FALLBACKS.build.model, "gemini-4-hydrogen-high");
+  assert.deepEqual(FALLBACKS.build, { backend: "agy", model: "gemini-4-hydrogen-high" });
   assert.notDeepEqual(resolveFallback("build"), resolveFallback("coder"));
 });
 
 test("resolveFallback is case-insensitive and safe on unknown seats", () => {
-  assert.equal(resolveFallback("CODER").backend, "opencode");
+  assert.equal(resolveFallback("CODER"), FALLBACKS.coder);
   assert.equal(resolveFallback("nonesuch"), null);
   assert.equal(resolveFallback(undefined), null);
 });
 
 test("coder's primary seat default is agy, gemini-4-hydrogen-high", () => {
-  assert.equal(resolveSeatDefault("coder").backend, "agy");
-  assert.equal(resolveSeatDefault("coder").model, "gemini-4-hydrogen-high");
+  assert.deepEqual(SEAT_DEFAULTS.coder, { backend: "agy", model: "gemini-4-hydrogen-high" });
+  assert.equal(resolveSeatDefault("coder"), SEAT_DEFAULTS.coder);
   assert.equal(resolveSeatDefault("build"), null, "build is not the coder seat");
 });
 
-test("read-only seats default to agy Hydrogen at xhigh", () => {
+test("read-only seats default to Codex Astra at xhigh", () => {
   for (const seat of ["reviewer", "adversary"]) {
-    assert.equal(resolveSeatDefault(seat).backend, "agy");
-    assert.equal(resolveSeatDefault(seat).model, "gemini-4-hydrogen-xhigh");
+    assert.deepEqual(SEAT_DEFAULTS[seat], { backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" });
+    assert.equal(resolveSeatDefault(seat), SEAT_DEFAULTS[seat]);
   }
 });
 
@@ -62,13 +79,21 @@ test("resolveCommandRoute: an OPENCODE_BACKEND in the env beats the seat default
   try {
     delete process.env.OPENCODE_BACKEND;
     assert.deepEqual(resolveCommandRoute("reviewer"), {
-      backend: "agy",
-      model: "gemini-4-hydrogen-xhigh",
+      backend: "codex",
+      model: "gpt-6.2-astra",
+      effort: "xhigh",
     });
-    assert.deepEqual(resolveCommandRoute("nonesuch"), { backend: undefined, model: undefined });
+    assert.deepEqual(resolveCommandRoute("nonesuch"), {
+      backend: undefined,
+      model: undefined,
+      effort: undefined,
+    });
     process.env.OPENCODE_BACKEND = "opencode";
-    // The agy model id must not leak onto opencode, where the agent file picks.
-    assert.deepEqual(resolveCommandRoute("reviewer"), { backend: "opencode", model: undefined });
+    assert.deepEqual(resolveCommandRoute("reviewer"), {
+      backend: "opencode",
+      model: undefined,
+      effort: undefined,
+    });
   } finally {
     if (saved === undefined) delete process.env.OPENCODE_BACKEND;
     else process.env.OPENCODE_BACKEND = saved;
@@ -98,6 +123,7 @@ test("transport failures are recognised", () => {
     new Error("opencode stream stalled: no tokens and no parts after 90s (provider likely rate limited)"),
     new Error("opencode stream stalled: no tokens and no parts after 90s"),
     new Error("Rate limit exceeded. Please try again later."),
+    new Error("You've hit your usage limit. Try again in 3 hours."),
     new Error("Too Many Requests"),
     new Error("AI_APICallError: Too Many Requests"),
   ];
@@ -144,8 +170,8 @@ test("empty results count as a failed turn", () => {
   assert.equal(isEmptyResult("ok"), false);
 });
 
-test("the reviewer fallback is blocked in-process and reported as a handoff", () => {
-  const reason = fallbackBlockedReason(FALLBACKS.reviewer);
+test("a handoff fallback is blocked in-process", () => {
+  const reason = fallbackBlockedReason({ handoff: "claude-subagent", model: "sonnet" });
   assert.match(reason, /claude-subagent handoff/);
 });
 
@@ -172,14 +198,16 @@ test("a bad result is rethrown without a second model running", async () => {
   assert.equal(calls, 1, "the fallback must not run on a real result");
 });
 
-test("a transport failure switches model for the retry", async () => {
+test("a coder transport failure retries on Codex with the fallback model and effort", async () => {
   const seen = [];
   const out = await runWithFallback({
     agent: "coder",
+    ...resolveSeatDefault("coder"),
     attempt: async (sel) => {
       seen.push({
         agent: sel.agent,
         model: sel.model,
+        effort: sel.effort,
         backend: process.env.OPENCODE_BACKEND,
       });
       if (seen.length === 1) throw new Error("connect ECONNREFUSED 127.0.0.1:4096");
@@ -188,8 +216,25 @@ test("a transport failure switches model for the retry", async () => {
   });
   assert.equal(out.value, "recovered");
   assert.equal(out.usedFallback, true);
-  assert.equal(seen[1].backend, "opencode");
-  assert.equal(seen[1].model, "openrouter/meta/muse-spark-1.3-contributor");
+  assert.deepEqual(seen[1], { agent: "coder", backend: "codex", model: "gpt-6.2-sol", effort: "high" });
+});
+
+test("a reviewer usage limit retries on agy without carrying over Codex effort", async () => {
+  const seen = [];
+  const out = await runWithFallback({
+    agent: "reviewer",
+    ...resolveSeatDefault("reviewer"),
+    attempt: async (sel) => {
+      seen.push(sel);
+      if (seen.length === 1) throw new Error("You've hit your usage limit. Try again in 3 hours.");
+      return { text: "recovered", value: "recovered" };
+    },
+  });
+  assert.equal(out.usedFallback, true);
+  assert.deepEqual(seen, [
+    { agent: "reviewer", backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" },
+    { agent: "reviewer", backend: "agy", model: "gemini-4-hydrogen-xhigh", effort: undefined },
+  ]);
 });
 
 test("a transport failure re-resolves transport and mints fresh session on fallback backend", async () => {
@@ -277,15 +322,22 @@ test("the environment is restored even when the fallback also fails", async () =
   assert.equal(process.env.AGY_MODEL, undefined);
 });
 
-test("an unreachable reviewer returns a handoff instead of throwing", async () => {
-  const out = await runWithFallback({
-    agent: "reviewer",
-    attempt: async () => { throw new Error("OpenCode API POST /session returned 503: down"); },
-  });
-  assert.equal(out.value, null);
-  assert.equal(out.handoff.handoff, "claude-subagent");
-  assert.equal(out.handoff.model, "sonnet");
-  assert.match(out.handoff.reason, /503/);
+test("an unreachable seat with a handoff fallback returns the handoff", async () => {
+  const agent = "handoff-test-seat";
+  FALLBACKS[agent] = { handoff: "claude-subagent", model: "sonnet" };
+  try {
+    const out = await runWithFallback({
+      agent,
+      attempt: async () => { throw new Error("OpenCode API POST /session returned 503: down"); },
+    });
+    assert.equal(out.value, null);
+    assert.equal(out.handoff.agent, agent);
+    assert.equal(out.handoff.handoff, "claude-subagent");
+    assert.equal(out.handoff.model, "sonnet");
+    assert.match(out.handoff.reason, /503/);
+  } finally {
+    delete FALLBACKS[agent];
+  }
 });
 
 test("a seat with no fallback rethrows the transport failure", async () => {
@@ -555,49 +607,52 @@ test("sendPrompt watcher aborts promptly on structured info.error 429", async ()
 test("quota error triggers runWithFallback to retry on agy", async () => {
   let calls = 0;
   const out = await runWithFallback({
-    agent: "coder",
+    agent: "build",
+    backend: "opencode",
     attempt: async (sel) => {
       calls++;
       if (calls === 1) {
         throw new Error("opencode rate limit / quota exceeded: Free usage exceeded, subscribe to Go");
       }
-      return { text: "recovered on agy", value: "recovered on agy" };
+      return { text: "recovered", value: sel.backend };
     },
   });
   assert.equal(out.usedFallback, true);
-  assert.equal(out.value, "recovered on agy");
+  assert.equal(out.value, "agy");
 });
 
 test("session idle timeout triggers runWithFallback to retry on agy", async () => {
   let calls = 0;
   const out = await runWithFallback({
-    agent: "coder",
+    agent: "build",
+    backend: "opencode",
     attempt: async (sel) => {
       calls++;
       if (calls === 1) {
         throw new Error("session idle timeout: 3601s > 3600s");
       }
-      return { text: "recovered after idle timeout", value: "recovered after idle timeout" };
+      return { text: "recovered", value: sel.backend };
     },
   });
   assert.equal(out.usedFallback, true);
-  assert.equal(out.value, "recovered after idle timeout");
+  assert.equal(out.value, "agy");
 });
 
 test("prompt timeout triggers runWithFallback to retry on agy", async () => {
   let calls = 0;
   const out = await runWithFallback({
-    agent: "coder",
+    agent: "build",
+    backend: "opencode",
     attempt: async (sel) => {
       calls++;
       if (calls === 1) {
         throw new Error("Aborted after 14400s (OPENCODE_PROMPT_TIMEOUT_MS=14400000). [prompt timeout]");
       }
-      return { text: "recovered after prompt timeout", value: "recovered after prompt timeout" };
+      return { text: "recovered", value: sel.backend };
     },
   });
   assert.equal(out.usedFallback, true);
-  assert.equal(out.value, "recovered after prompt timeout");
+  assert.equal(out.value, "agy");
 });
 
 test("parseOpencodeLogError extracts error.error and strips AI_APICallError prefix", () => {
@@ -781,17 +836,18 @@ test("sendPrompt watcher aborts promptly when server log records an error for th
 test("stalled stream error triggers runWithFallback to retry on agy", async () => {
   let calls = 0;
   const out = await runWithFallback({
-    agent: "coder",
+    agent: "build",
+    backend: "opencode",
     attempt: async (sel) => {
       calls++;
       if (calls === 1) {
         throw new Error("opencode stream stalled: no tokens and no parts after 90s (provider likely rate limited)");
       }
-      return { text: "recovered on fallback", value: "recovered on fallback" };
+      return { text: "recovered", value: sel.backend };
     },
   });
   assert.equal(out.usedFallback, true);
-  assert.equal(out.value, "recovered on fallback");
+  assert.equal(out.value, "agy");
 });
 
 test("a fallback onto the target the primary just exhausted is refused", async () => {
@@ -823,7 +879,7 @@ test("a socket failure on the same target still gets its one retry", async () =>
   process.env.AGY_MODEL = "gemini-4-hydrogen-high";
   try {
     await runWithFallback({
-      agent: "coder",
+      agent: "build",
       model: "gemini-4-hydrogen-high",
       backend: "agy",
       attempt: async (opts) => {
@@ -836,7 +892,7 @@ test("a socket failure on the same target still gets its one retry", async () =>
   } finally {
     delete process.env.AGY_MODEL;
   }
-  assert.equal(attempts.length, 2, "a transient failure is worth one retry");
+  assert.deepEqual(attempts, ["agy", "agy"], "a transient failure is worth one retry");
 });
 
 test("isExhaustionFailure separates no-allowance from unreachable", async () => {

@@ -434,20 +434,20 @@ describe("codex backend wiring", () => {
 
   it("runWithFallback deduplicates exhausted CODEX_MODEL targets without throwing away env", async () => {
     setEnv({ OPENCODE_BACKEND: "codex", CODEX_MODEL: "gpt-6.2-sol" });
-    // Even if a seat had a codex fallback with same model, CODEX_MODEL is read
-    // as primaryModel; and when fallback targets another backend, CODEX_MODEL
-    // is left intact.
     let calls = 0;
-    const out = await runWithFallback({
-      agent: "coder",
-      backend: "codex",
-      attempt: async () => {
-        calls++;
-        if (calls === 1) throw new Error("rate limit exceeded");
-        return { text: "ok", value: "ok" };
-      },
-    });
-    assert.equal(out.usedFallback, true);
+    const err = new Error("You've hit your usage limit. Try again in 3 hours.");
+    await assert.rejects(
+      runWithFallback({
+        agent: "coder",
+        backend: "codex",
+        attempt: async () => {
+          calls++;
+          throw err;
+        },
+      }),
+      (error) => error === err,
+    );
+    assert.equal(calls, 1);
     assert.equal(process.env.CODEX_MODEL, "gpt-6.2-sol");
     assert.equal(process.env.OPENCODE_BACKEND, "codex");
   });
@@ -784,6 +784,40 @@ describe("codex client against fake binary", () => {
     assert.equal(job.opencodeSessionId, "01a23fae-7688-7b53-bb5e-c1f906dbacad");
     const logText = fs.readFileSync(job.logFile, "utf8");
     assert.match(logText, /Connecting to Codex/);
+  });
+
+  it("handler-level: detached reviewer and adversary tasks use Codex Astra at xhigh", () => {
+    setEnv({
+      OPENCODE_BACKEND: undefined,
+      CLAUDE_PLUGIN_ROOT: undefined,
+      AGY_BINARY: path.join(tmpDir, "missing-agy"),
+    });
+    for (const agent of ["reviewer", "adversary"]) {
+      const workDir = path.join(tmpDir, agent);
+      fs.mkdirSync(workDir);
+      const opts = {
+        cwd: workDir,
+        stdio: ["ignore", "ignore", "inherit"],
+        timeout: 5000,
+      };
+      execFileSync(
+        process.execPath,
+        [COMPANION_SCRIPT, "task", "--background", "--agent", agent, `check ${agent}`],
+        opts,
+      );
+      const queuedJob = loadState(workDir).jobs[0];
+      assert.ok(queuedJob, `missing ${agent} job`);
+      execFileSync(
+        process.execPath,
+        [COMPANION_SCRIPT, "wait-and-result", "--max-wait", "3", queuedJob.id],
+        opts,
+      );
+      const job = loadState(workDir).jobs.find((entry) => entry.id === queuedJob.id);
+      assert.equal(job.status, "completed", job.errorMessage);
+      assert.equal(job.backend, "codex");
+      const execLine = loggedArgs().split("\n").find((line) => line.startsWith(`exec --json -C ${workDir} `));
+      assert.match(execLine, /-s read-only -m gpt-6\.2-astra -c model_reasoning_effort=xhigh(?: |$)/);
+    }
   });
 
   it("__test exposes resolved timeout knobs", () => {

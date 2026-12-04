@@ -253,7 +253,7 @@ describe("runReviewLoop", () => {
     );
   });
 
-  test("a coder that fell back to the metered seat halts before a second paid round", async () => {
+  test("a coder that used its fallback halts before a second fix round", async () => {
     let fixes = 0;
     const got = await runReviewLoop({
       review: async () => ({ findings: [blockingFinding()] }),

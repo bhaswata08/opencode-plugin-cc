@@ -168,13 +168,10 @@ async function handleReview(argv) {
         return { client, session };
       };
 
-      // The reviewer seat, not agy's bare "plan": this carries the configured
-      // review model, and its agent file is read-only the same way plan is.
       const route = resolveCommandRoute("reviewer");
       const { value, handoff } = await runWithFallback({
         agent: "reviewer",
-        backend: route.backend,
-        model: route.model,
+        ...route,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -183,6 +180,7 @@ async function handleReview(argv) {
           const response = await client.sendPrompt(session.id, prompt, {
             agent: sel.agent,
             model: sel.model,
+            effort: sel.effort,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
@@ -262,8 +260,7 @@ async function handleAdversarialReview(argv) {
       const route = resolveCommandRoute("adversary");
       const { value, handoff } = await runWithFallback({
         agent: "adversary",
-        backend: route.backend,
-        model: route.model,
+        ...route,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -272,6 +269,7 @@ async function handleAdversarialReview(argv) {
           const response = await client.sendPrompt(session.id, prompt, {
             agent: sel.agent,
             model: sel.model,
+            effort: sel.effort,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
@@ -367,14 +365,12 @@ function concurrencyRefusal(workspace, agentName) {
 async function maybeRunReviewLoop({
   workspace,
   jobId,
-  agentName,
   isWrite,
   resumed,
   rounds,
   coderClient,
   coderSessionId,
-  coderModel,
-  coderBackend,
+  coderRoute,
   baselineTree,
   report,
   log,
@@ -414,7 +410,6 @@ async function maybeRunReviewLoop({
   // transport. A coder sent to opencode must not drag the review with it.
   const reviewerSeat = resolveSeatDefault("reviewer");
   const reviewerBackend = reviewerSeat?.backend ?? "opencode";
-  const reviewerModel = reviewerSeat?.model;
 
   const runReviewPass = async ({ round, previousFindings }) => {
     report("reviewing", round === 1 ? "Reviewing the change..." : "Verifying the fix...");
@@ -429,7 +424,8 @@ async function maybeRunReviewLoop({
     const { value, usedFallback, handoff } = await runWithFallback({
       agent: "reviewer",
       backend: reviewerBackend,
-      model: reviewerModel,
+      model: reviewerSeat?.model,
+      effort: reviewerSeat?.effort,
       log,
       connect: async (backend) => {
         const client = await connect({ cwd: workspace, backend });
@@ -446,6 +442,7 @@ async function maybeRunReviewLoop({
         const response = await client.sendPrompt(session.id, prompt, {
           agent: sel.agent,
           model: sel.model,
+          effort: sel.effort,
           onProgress: (line) => log(line),
         });
         const t = extractResponseText(response);
@@ -470,23 +467,21 @@ async function maybeRunReviewLoop({
     const prompt = buildFixPrompt(findings);
 
     const { usedFallback, handoff } = await runWithFallback({
-      agent: agentName,
-      model: coderModel,
-      backend: coderBackend,
+      ...coderRoute,
       log,
       attempt: async (sel) => {
         // The fix has to land in the coder's own session, which lives on
-        // coderBackend. A fallback onto another backend would send its model
-        // id to this client (an OpenRouter id to agy, say) and fail with a
-        // misleading "unknown model". Refuse it by name; the loop halts.
-        if (sel.backend && sel.backend !== coderBackend) {
+        // the backend that completed the task. The loop halts if the fix
+        // would have to move that session to another backend.
+        if (sel.backend !== coderRoute.backend) {
           throw new Error(
-            `the fix round cannot move the coder's ${coderBackend} session to ${sel.backend}`,
+            `the fix round cannot move the coder's ${coderRoute.backend} session to ${sel.backend}`,
           );
         }
         const response = await coderClient.sendPrompt(coderSessionId, prompt, {
           agent: sel.agent,
           model: sel.model,
+          effort: sel.effort,
           onProgress: (line) => log(line),
         });
         const t = extractResponseText(response);
@@ -602,6 +597,7 @@ async function handleTask(argv) {
   const seatDefault = explicitBackend === undefined ? resolveSeatDefault(agentName) : null;
   const initialBackend = explicitBackend ?? seatDefault?.backend ?? resolveBackendName();
   const initialModel = options.model ?? seatDefault?.model;
+  const initialEffort = options.model === undefined ? seatDefault?.effort : undefined;
   // Keep OPENCODE_BACKEND consistent with what this dispatch actually runs
   // on, including a seat default picked implicitly, so any later
   // resolveBackendName() call in this process (diagnostics, a nested helper
@@ -670,6 +666,7 @@ async function handleTask(argv) {
     if (isWrite) workerArgs.push("--write");
     if (resumeSessionId) workerArgs.push("--resume-session", resumeSessionId);
     if (initialModel) workerArgs.push("--model", initialModel);
+    if (initialEffort) workerArgs.push("--effort", initialEffort);
     if (reviewRounds !== undefined) {
       workerArgs.push("--review-rounds", String(reviewRounds));
     }
@@ -725,6 +722,7 @@ async function handleTask(argv) {
       const { value, usedFallback, handoff } = await runWithFallback({
         agent: agentName,
         model: initialModel,
+        effort: initialEffort,
         backend: initialBackend,
         log,
         connect: connectSession,
@@ -734,13 +732,14 @@ async function handleTask(argv) {
           const response = await client.sendPrompt(session.id, prompt, {
             agent: sel.agent,
             model: sel.model,
+            effort: sel.effort,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
           // no-op there). No-op for opencode.
           activeSessionId = effectiveSessionId(workspace, job.id, session.id, response);
           const t = extractResponseText(response);
-          return { text: t, value: { text: t, response } };
+          return { text: t, value: { text: t, response, route: sel } };
         },
       });
 
@@ -764,14 +763,12 @@ async function handleTask(argv) {
       const loopResult = await maybeRunReviewLoop({
         workspace,
         jobId: job.id,
-        agentName,
         isWrite,
         resumed: Boolean(resumeSessionId),
         rounds: reviewRounds,
         coderClient: activeClient,
         coderSessionId: activeSessionId,
-        coderModel: initialModel,
-        coderBackend: initialBackend,
+        coderRoute: value.route,
         baselineTree,
         report,
         log,
@@ -809,7 +806,7 @@ async function handleTask(argv) {
 
 async function handleTaskWorker(argv) {
   const { options } = parseArgs(argv, {
-    valueOptions: ["job-id", "workspace", "task-text", "agent", "model", "resume-session", "backend", "review-rounds"],
+    valueOptions: ["job-id", "workspace", "task-text", "agent", "model", "effort", "resume-session", "backend", "review-rounds"],
     booleanOptions: ["write"],
   });
 
@@ -866,6 +863,7 @@ async function handleTaskWorker(argv) {
       const { value, usedFallback, handoff } = await runWithFallback({
         agent: agentName,
         model: options.model,
+        effort: options.effort,
         backend: initialBackend,
         log,
         connect: connectSession,
@@ -875,13 +873,14 @@ async function handleTaskWorker(argv) {
           const response = await client.sendPrompt(session.id, prompt, {
             agent: sel.agent,
             model: sel.model,
+            effort: sel.effort,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
           // no-op there). No-op for opencode.
           activeSessionId = effectiveSessionId(workspace, jobId, session.id, response);
           const text = extractResponseText(response);
-          return { text, value: text };
+          return { text, value: { text, route: sel } };
         },
       });
 
@@ -896,7 +895,7 @@ async function handleTaskWorker(argv) {
         );
       }
 
-      const text = value;
+      const { text } = value;
       if (usedFallback) upsertJob(workspace, { id: jobId, usedFallback: true });
       // See the foreground path: keep the answer if the loop dies.
       upsertJob(workspace, { id: jobId, agentOutput: text });
@@ -904,14 +903,12 @@ async function handleTaskWorker(argv) {
       const loopResult = await maybeRunReviewLoop({
         workspace,
         jobId,
-        agentName,
         isWrite,
         resumed: Boolean(resumeSessionId),
         rounds: reviewRounds,
         coderClient: activeClient,
         coderSessionId: activeSessionId,
-        coderModel: options.model,
-        coderBackend: initialBackend,
+        coderRoute: value.route,
         baselineTree,
         report,
         log,

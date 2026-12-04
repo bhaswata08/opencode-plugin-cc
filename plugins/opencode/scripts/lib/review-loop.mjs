@@ -13,9 +13,7 @@
 //     round and never converges.
 //  3. Only correctness findings go back to the coder. A full coder round for a
 //     rename costs more than the rename.
-//  4. It halts, never spins, on a handoff (the reviewer fallback is a Claude
-//     Code subagent, which a worker cannot spawn) and on a coder fallback
-//     (which leaves the paid seat for the metered one, once per round).
+//  4. It halts on handoff and, by default, when a seat uses its fallback.
 //
 // The loop runs inside the caller's already-tracked job, so it holds ONE
 // concurrency slot for its whole life rather than re-acquiring one per round.
@@ -104,7 +102,7 @@ export function partitionFindings(findings) {
  * @param {(ctx: {round: number, previousFindings?: object[]}) => Promise<{findings?: object[], handoff?: object, usedFallback?: boolean}>} opts.review
  * @param {(ctx: {round: number, findings: object[]}) => Promise<{handoff?: object, usedFallback?: boolean}>} opts.fix
  * @param {number} [opts.maxRounds] - lower the cap for one dispatch; it cannot be raised past MAX_FIX_ROUNDS
- * @param {boolean} [opts.allowFallback] - keep going after a seat fell back to its metered backup
+ * @param {boolean} [opts.allowFallback] - keep going after a seat used its fallback
  * @param {(msg: string) => void} [opts.log]
  * @returns {Promise<{status: "clean"|"exhausted"|"halted", reason: string, fixRounds: number, findings: object[], advisory: object[], handoff: object|null}>}
  */
@@ -177,10 +175,8 @@ export async function runReviewLoop({
       return done("halted", "coder handed off to the orchestrator", fixResult.handoff);
     }
     if (fixResult?.usedFallback && !allowFallback) {
-      // The paid seat went down and the fix landed on the metered one. One
-      // round of that is a fallback; a loop of it is a bill.
-      log("Review loop halted: the coder fell back to its metered seat.");
-      return done("halted", "coder used its fallback seat, which is metered");
+      log("Review loop halted: the coder fell back to its backup seat.");
+      return done("halted", "coder used its fallback seat");
     }
 
     round++;
