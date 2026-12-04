@@ -53,8 +53,9 @@ export const SEAT_DEFAULTS = {
   // agy/gemini is the paid, durable route; see the note on FALLBACKS.coder
   // for what it falls back to when agy cannot be reached.
   //
-  // Headless agy (`--print`) serves only the Gemini 4 Hydrogen family as of
-  // agy 1.5.21; Carbon, Neon and the Claude models are TUI-only. The coder
+  // The account's Google plan covers only the Gemini 4 Hydrogen family. Neon,
+  // Carbon and the Claude models need a paid Google AI Pro or Ultra plan, and
+  // `--model` rejects them as unknown until the plan includes them. The coder
   // runs at high (agy's default effort, about half the wall time of xhigh);
   // the read-only seats run at xhigh because their output is short and the
   // judgment is the product. Both read-only seats map to agy's plan mode.
