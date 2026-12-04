@@ -24,7 +24,7 @@ import { ensureOpencodeConfig, readOpencodeConfig, missingPermissions, resolveCo
 import { stateRoot } from "./lib/state.mjs";
 import { runCommand } from "./lib/process.mjs";
 import { getCapability, readAgySettings } from "./lib/agy-runner.mjs";
-import { runWithFallback, resolveSeatDefault } from "./lib/fallback.mjs";
+import { runWithFallback, resolveSeatDefault, resolveCommandRoute } from "./lib/fallback.mjs";
 import { shouldRunLoop, runReviewLoop, renderLoopOutcome } from "./lib/review-loop.mjs";
 
 const PLUGIN_ROOT = process.env.CLAUDE_PLUGIN_ROOT || path.resolve(import.meta.dirname, "..");
@@ -169,8 +169,11 @@ async function handleReview(argv) {
 
       // The reviewer seat, not agy's bare "plan": this carries the configured
       // review model, and its agent file is read-only the same way plan is.
+      const route = resolveCommandRoute("reviewer");
       const { value, handoff } = await runWithFallback({
         agent: "reviewer",
+        backend: route.backend,
+        model: route.model,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -255,8 +258,11 @@ async function handleAdversarialReview(argv) {
         return { client, session };
       };
 
+      const route = resolveCommandRoute("adversary");
       const { value, handoff } = await runWithFallback({
         agent: "adversary",
+        backend: route.backend,
+        model: route.model,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -402,11 +408,12 @@ async function maybeRunReviewLoop({
   }
   log(`Review loop starting: ${decision.reason}.`);
 
-  // The reviewer seat is resolved explicitly rather than from
-  // OPENCODE_BACKEND, which the coder dispatch may have just pinned to agy.
-  // The reviewer credential lives on opencode; inheriting the coder transport
-  // would silently review on the wrong account.
-  const reviewerBackend = resolveSeatDefault("reviewer")?.backend ?? "opencode";
+  // The reviewer seat is resolved from its own seat default rather than from
+  // OPENCODE_BACKEND, which the coder dispatch has just pinned to its own
+  // transport. A coder sent to opencode must not drag the review with it.
+  const reviewerSeat = resolveSeatDefault("reviewer");
+  const reviewerBackend = reviewerSeat?.backend ?? "opencode";
+  const reviewerModel = reviewerSeat?.model;
 
   const runReviewPass = async ({ round, previousFindings }) => {
     report("reviewing", round === 1 ? "Reviewing the change..." : "Verifying the fix...");
@@ -421,6 +428,7 @@ async function maybeRunReviewLoop({
     const { value, usedFallback, handoff } = await runWithFallback({
       agent: "reviewer",
       backend: reviewerBackend,
+      model: reviewerModel,
       log,
       connect: async (backend) => {
         const client = await connect({ cwd: workspace, backend });

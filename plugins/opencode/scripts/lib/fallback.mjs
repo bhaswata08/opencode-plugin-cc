@@ -34,12 +34,13 @@ export const FALLBACKS = {
   // none of coder.md's model, variant, temperature, or system prompt. It is mapped
   // here only so a dispatch that reached build anyway still falls back somewhere
   // sane. Do not treat build and coder as interchangeable.
-  build: { backend: "agy", model: "gemini-3.8-flash-high" },
+  build: { backend: "agy", model: "gemini-4-hydrogen-high" },
 
+  // reviewer and adversary run on agy by default (SEAT_DEFAULTS). When agy is
+  // down or its quota is spent, reviewer hands back to a Sonnet subagent and
+  // adversary crosses to opencode, where adversary-fallback.md carries a
+  // different model (Kimi K3.1 Pro via OpenRouter) with the adversary prompt.
   reviewer: { handoff: "claude-subagent", model: "sonnet" },
-
-  // Same backend, so the whole agent file swaps: muse spark at variant xhigh
-  // with the adversary prompt intact.
   adversary: { backend: "opencode", agent: "adversary-fallback" },
 };
 
@@ -51,8 +52,31 @@ export const FALLBACKS = {
 export const SEAT_DEFAULTS = {
   // agy/gemini is the paid, durable route; see the note on FALLBACKS.coder
   // for what it falls back to when agy cannot be reached.
-  coder: { backend: "agy", model: "gemini-3.8-flash-high" },
+  //
+  // Headless agy (`--print`) serves only the Gemini 4 Hydrogen family as of
+  // agy 1.5.21; Carbon, Neon and the Claude models are TUI-only. The coder
+  // runs at high (agy's default effort, about half the wall time of xhigh);
+  // the read-only seats run at xhigh because their output is short and the
+  // judgment is the product. Both read-only seats map to agy's plan mode.
+  coder: { backend: "agy", model: "gemini-4-hydrogen-high" },
+  reviewer: { backend: "agy", model: "gemini-4-hydrogen-xhigh" },
+  adversary: { backend: "agy", model: "gemini-4-hydrogen-xhigh" },
 };
+
+/**
+ * Backend + model for a standalone read-only command (review, adversarial
+ * review). These take no --backend flag, so an OPENCODE_BACKEND set in the
+ * environment is the explicit choice and wins; the agent file then picks the
+ * model on opencode, or AGY_MODEL on agy. Otherwise the seat default applies.
+ * @param {string} agent
+ * @returns {{backend: string|undefined, model: string|undefined}}
+ */
+export function resolveCommandRoute(agent) {
+  const envBackend = process.env.OPENCODE_BACKEND;
+  if (envBackend) return { backend: envBackend, model: undefined };
+  const seat = resolveSeatDefault(agent);
+  return { backend: seat?.backend, model: seat?.model };
+}
 
 /**
  * Look up the fallback for an agent seat.

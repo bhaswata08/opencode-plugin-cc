@@ -7,6 +7,7 @@ import {
   FALLBACKS,
   resolveFallback,
   resolveSeatDefault,
+  resolveCommandRoute,
   isTransportFailure,
   isEmptyResult,
   fallbackBlockedReason,
@@ -33,7 +34,7 @@ test("every seat the user configured has a fallback", () => {
 
 test("build keeps its own agy fallback, independent of coder's", () => {
   assert.equal(FALLBACKS.build.backend, "agy");
-  assert.equal(FALLBACKS.build.model, "gemini-3.8-flash-high");
+  assert.equal(FALLBACKS.build.model, "gemini-4-hydrogen-high");
   assert.notDeepEqual(resolveFallback("build"), resolveFallback("coder"));
 });
 
@@ -43,11 +44,35 @@ test("resolveFallback is case-insensitive and safe on unknown seats", () => {
   assert.equal(resolveFallback(undefined), null);
 });
 
-test("coder's primary seat default is agy, gemini-3.8-flash-high", () => {
+test("coder's primary seat default is agy, gemini-4-hydrogen-high", () => {
   assert.equal(resolveSeatDefault("coder").backend, "agy");
-  assert.equal(resolveSeatDefault("coder").model, "gemini-3.8-flash-high");
+  assert.equal(resolveSeatDefault("coder").model, "gemini-4-hydrogen-high");
   assert.equal(resolveSeatDefault("build"), null, "build is not the coder seat");
-  assert.equal(resolveSeatDefault("reviewer"), null);
+});
+
+test("read-only seats default to agy Hydrogen at xhigh", () => {
+  for (const seat of ["reviewer", "adversary"]) {
+    assert.equal(resolveSeatDefault(seat).backend, "agy");
+    assert.equal(resolveSeatDefault(seat).model, "gemini-4-hydrogen-xhigh");
+  }
+});
+
+test("resolveCommandRoute: an OPENCODE_BACKEND in the env beats the seat default", () => {
+  const saved = process.env.OPENCODE_BACKEND;
+  try {
+    delete process.env.OPENCODE_BACKEND;
+    assert.deepEqual(resolveCommandRoute("reviewer"), {
+      backend: "agy",
+      model: "gemini-4-hydrogen-xhigh",
+    });
+    assert.deepEqual(resolveCommandRoute("nonesuch"), { backend: undefined, model: undefined });
+    process.env.OPENCODE_BACKEND = "opencode";
+    // The agy model id must not leak onto opencode, where the agent file picks.
+    assert.deepEqual(resolveCommandRoute("reviewer"), { backend: "opencode", model: undefined });
+  } finally {
+    if (saved === undefined) delete process.env.OPENCODE_BACKEND;
+    else process.env.OPENCODE_BACKEND = saved;
+  }
 });
 
 test("transport failures are recognised", () => {
@@ -219,7 +244,7 @@ test("a transport failure re-resolves transport and mints fresh session on fallb
     sessions[1].session.id,
     "retry must run against the freshly minted fallback session, not the primary session",
   );
-  assert.equal(attempts[1].model, "gemini-3.8-flash-high");
+  assert.equal(attempts[1].model, "gemini-4-hydrogen-high");
 });
 
 
@@ -772,12 +797,12 @@ test("stalled stream error triggers runWithFallback to retry on agy", async () =
 test("a fallback onto the target the primary just exhausted is refused", async () => {
   const attempts = [];
   const err = new Error("agy run ERROR: Individual quota reached. Resets in 12h.");
-  process.env.AGY_MODEL = "gemini-3.8-flash-high";
+  process.env.AGY_MODEL = "gemini-4-hydrogen-high";
   try {
     await assert.rejects(
       runWithFallback({
         agent: "build",
-        model: "gemini-3.8-flash-high",
+        model: "gemini-4-hydrogen-high",
         backend: "agy",
         attempt: async (opts) => {
           attempts.push(opts.backend);
@@ -795,11 +820,11 @@ test("a fallback onto the target the primary just exhausted is refused", async (
 
 test("a socket failure on the same target still gets its one retry", async () => {
   const attempts = [];
-  process.env.AGY_MODEL = "gemini-3.8-flash-high";
+  process.env.AGY_MODEL = "gemini-4-hydrogen-high";
   try {
     await runWithFallback({
       agent: "coder",
-      model: "gemini-3.8-flash-high",
+      model: "gemini-4-hydrogen-high",
       backend: "agy",
       attempt: async (opts) => {
         attempts.push(opts.backend);
