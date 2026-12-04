@@ -10,7 +10,7 @@ import fs from "node:fs";
 
 import { parseArgs, extractTaskText } from "./lib/args.mjs";
 import { spawnDetached } from "./lib/process.mjs";
-import { isServerRunning, ensureServer, createClient, connect, resolveBackendName, validateBackend, effectiveSessionId, isBackendInstalled, getBackendVersion } from "./lib/backend.mjs";
+import { isServerRunning, ensureServer, createClient, connect, resolveBackendName, validateBackend, effectiveSessionId, isBackendInstalled, getBackendVersion, isCliBackend, backendLabel } from "./lib/backend.mjs";
 import { resolveWorkspace } from "./lib/workspace.mjs";
 import { loadState, updateState, upsertJob, generateJobId, jobDataPath, jobLogPath, listActiveJobs, hasWorkspaceState } from "./lib/state.mjs";
 import { buildStatusSnapshot, resolveResultJob, resolveCancelableJob, enrichJob, matchJobReference } from "./lib/job-control.mjs";
@@ -24,6 +24,7 @@ import { ensureOpencodeConfig, readOpencodeConfig, missingPermissions, resolveCo
 import { stateRoot } from "./lib/state.mjs";
 import { runCommand } from "./lib/process.mjs";
 import { getCapability, readAgySettings } from "./lib/agy-runner.mjs";
+import { getCapability as getCodexCapability } from "./lib/codex-runner.mjs";
 import { runWithFallback, resolveSeatDefault, resolveCommandRoute } from "./lib/fallback.mjs";
 import { shouldRunLoop, runReviewLoop, renderLoopOutcome } from "./lib/review-loop.mjs";
 
@@ -157,7 +158,7 @@ async function handleReview(argv) {
       let activeSessionId;
 
       const connectSession = async (backend) => {
-        report("starting", `Connecting to ${backend === "agy" ? "Agy" : "OpenCode"} server...`);
+        report("starting", `Connecting to ${backendLabel(backend)} server...`);
         const client = await connect({ cwd: workspace, backend });
         report("reviewing", "Creating review session...");
         const session = await client.createSession({ title: `Code Review ${job.id}` });
@@ -248,7 +249,7 @@ async function handleAdversarialReview(argv) {
       let activeSessionId;
 
       const connectSession = async (backend) => {
-        report("starting", `Connecting to ${backend === "agy" ? "Agy" : "OpenCode"} server...`);
+        report("starting", `Connecting to ${backendLabel(backend)} server...`);
         const client = await connect({ cwd: workspace, backend });
         report("reviewing", "Creating adversarial review session...");
         const session = await client.createSession({ title: `Adversarial Review ${job.id}` });
@@ -474,6 +475,15 @@ async function maybeRunReviewLoop({
       backend: coderBackend,
       log,
       attempt: async (sel) => {
+        // The fix has to land in the coder's own session, which lives on
+        // coderBackend. A fallback onto another backend would send its model
+        // id to this client (an OpenRouter id to agy, say) and fail with a
+        // misleading "unknown model". Refuse it by name; the loop halts.
+        if (sel.backend && sel.backend !== coderBackend) {
+          throw new Error(
+            `the fix round cannot move the coder's ${coderBackend} session to ${sel.backend}`,
+          );
+        }
         const response = await coderClient.sendPrompt(coderSessionId, prompt, {
           agent: sel.agent,
           model: sel.model,
@@ -696,7 +706,7 @@ async function handleTask(argv) {
       let activeSessionId;
 
       const connectSession = async (backend) => {
-        report("starting", `Connecting to ${backend === "agy" ? "Agy" : "OpenCode"} server...`);
+        report("starting", `Connecting to ${backendLabel(backend)} server...`);
         const client = await connect({ cwd: workspace, backend });
         let session;
         if (resumeSessionId && backend === initialBackend) {
@@ -837,7 +847,7 @@ async function handleTaskWorker(argv) {
       let activeSessionId;
 
       const connectSession = async (backend) => {
-        report("starting", `Background worker connecting to ${backend === "agy" ? "Agy" : "OpenCode"}...`);
+        report("starting", `Background worker connecting to ${backendLabel(backend)}...`);
         const client = await connect({ cwd: workspace, backend });
         let session;
         if (resumeSessionId && backend === initialBackend) {
@@ -1019,9 +1029,9 @@ async function handleStatus(argv) {
     const baseUrl = "http://127.0.0.1:4096";
     await Promise.all(snapshot.running.map(async (job) => {
       if (!job.opencodeSessionId) return;
-      // Agy backend: no server session to probe for live activity; the job
-      // phase from state.json is the breadcrumb.
-      if ((job.backend ?? "opencode") === "agy") return;
+      // CLI backends (agy, codex): no server session to probe for live
+      // activity; the job phase from state.json is the breadcrumb.
+      if (isCliBackend(job.backend ?? "opencode")) return;
       const act = await getSessionLastActivity(baseUrl, job.opencodeSessionId);
       if (!act) return;
       const age = act.ageSec != null ? `${act.ageSec}s ago` : "";
@@ -1219,9 +1229,9 @@ async function handleCancel(argv) {
   }
 
   // Abort the OpenCode session if we have one
-  if (job.opencodeSessionId) {
+  if (job.opencodeSessionId && !isCliBackend(job.backend ?? "opencode")) {
     try {
-      const client = createClient("http://127.0.0.1:4096");
+      const client = createClient("http://127.0.0.1:4096", { backend: job.backend ?? "opencode" });
       await client.abortSession(job.opencodeSessionId);
     } catch {
       // Server may not be running
@@ -1235,12 +1245,12 @@ async function handleCancel(argv) {
     } catch {
       // Process may already be gone
     }
-    // Agy backend: the worker's child is the `agy --print` process itself
+    // CLI backends (agy, codex): the worker's child is the CLI process itself
     // (no server-side session to abort). The worker was spawned detached so
-    // it leads its own process group — signal the group so the agy child
-    // dies with it instead of running orphaned. Guarded to agy jobs only so
+    // it leads its own process group — signal the group so the CLI child
+    // dies with it instead of running orphaned. Guarded to CLI jobs only so
     // opencode cancel behaviour is unchanged.
-    if ((job.backend ?? "opencode") === "agy") {
+    if (isCliBackend(job.backend ?? "opencode")) {
       try {
         process.kill(-job.pid, "SIGTERM");
       } catch {
@@ -1484,6 +1494,8 @@ async function handleDoctor(argv) {
 
   if (backend === "agy") {
     await doctorAgyChecks(push);
+  } else if (backend === "codex") {
+    await doctorCodexChecks(push);
   } else {
     await doctorOpencodeChecks(push, { fix });
   }
@@ -1656,6 +1668,25 @@ async function doctorAgyChecks(push) {
   }
 }
 
+async function doctorCodexChecks(push) {
+  const cap = await getCodexCapability();
+
+  if (cap.version) {
+    push("codex-binary", "PASS", `${cap.binary} ${cap.version}`, null);
+  } else {
+    push("codex-binary", "FAIL", "not usable",
+      cap.problems[0] ?? "Install codex and ensure it is on PATH");
+  }
+
+  if (cap.authPresent) {
+    push("codex-auth", "PASS", "logged in", null);
+  } else {
+    push("codex-auth", "FAIL",
+      cap.problems.find((p) => /not logged in/.test(p)) ?? "codex is not logged in",
+      "Run \"codex login\" to authenticate");
+  }
+}
+
 // ------------------------------------------------------------------
 // Config (resolved settings dump — easier onboarding than reading source)
 // ------------------------------------------------------------------
@@ -1665,13 +1696,19 @@ async function handleConfig(argv) {
   const wantJson = !!options.json;
 
   const envSpec = [
-    ["OPENCODE_BACKEND",          "opencode", "Transport backend: opencode | agy"],
+    ["OPENCODE_BACKEND",          "opencode", "Transport backend: opencode | agy | codex"],
     ["AGY_BINARY",                "agy", "agy binary override"],
     ["AGY_MODEL",                 "(unset)", "Default agy model (per-call --model wins)"],
     ["AGY_EFFORT",                "(unset)", "Default agy reasoning effort: low|medium|high"],
     ["AGY_PRINT_TIMEOUT_MS",      "(OPENCODE_PROMPT_TIMEOUT_MS)", "agy --print absolute cap"],
     ["AGY_IDLE_TIMEOUT_MS",       "(OPENCODE_IDLE_TIMEOUT_MS)", "agy idle watchdog (no stream activity → abort)"],
     ["AGY_MAX_IDLE_EXTENSIONS",   "(OPENCODE_MAX_IDLE_EXTENSIONS)", "agy idle watchdog extensions when child running"],
+    ["CODEX_BINARY",              "codex", "codex binary override"],
+    ["CODEX_MODEL",               "(unset)", "Default codex model (per-call --model wins)"],
+    ["CODEX_EFFORT",              "(unset)", "Default codex reasoning effort: low|medium|high|xhigh|max"],
+    ["CODEX_EXEC_TIMEOUT_MS",     "(OPENCODE_PROMPT_TIMEOUT_MS)", "codex exec absolute cap"],
+    ["CODEX_IDLE_TIMEOUT_MS",     "(OPENCODE_IDLE_TIMEOUT_MS)", "codex idle watchdog (no stream activity → abort)"],
+    ["CODEX_MAX_IDLE_EXTENSIONS", "(OPENCODE_MAX_IDLE_EXTENSIONS)", "codex idle watchdog extensions when child running"],
     ["OPENCODE_REQUEST_TIMEOUT_MS", "1800000", "Per-HTTP-request abort timeout"],
     ["OPENCODE_PROMPT_TIMEOUT_MS",  "14400000", "sendPrompt absolute cap (race against server 5min body-close)"],
     ["OPENCODE_IDLE_TIMEOUT_MS",    "900000", "Session idle watchdog (no activity → abort)"],
@@ -1697,12 +1734,12 @@ async function handleConfig(argv) {
   const sRoot = stateRoot(workspace);
   const cfg = readOpencodeConfig();
   const missing = missingPermissions(cfg.data);
-  // Agy backend has no server: report the capability check instead of the
-  // opencode health endpoint. Opencode path below is untouched.
+  // CLI backends (agy, codex) have no server: report the capability check
+  // instead of the opencode health endpoint. Opencode path below is untouched.
   const backend = resolveBackendName();
-  const serverUrl = backend === "agy" ? "agy:cli" : "http://127.0.0.1:4096";
+  const serverUrl = backend === "agy" ? "agy:cli" : backend === "codex" ? "codex:cli" : "http://127.0.0.1:4096";
   let serverReachable = false;
-  if (backend === "agy") {
+  if (isCliBackend(backend)) {
     serverReachable = await isServerRunning();
   } else {
     try {

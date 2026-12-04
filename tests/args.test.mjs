@@ -301,7 +301,7 @@ describe("task subcommand integration", () => {
     const res = runTask(["--backend", "bogus", "say hello"]);
     assert.notEqual(res.status, 0);
     assert.ok(
-      res.stderr.includes('Unknown --backend="bogus"') && res.stderr.includes('expected "opencode" or "agy"'),
+      res.stderr.includes('Unknown --backend="bogus"') && res.stderr.includes('expected "opencode" or "agy" or "codex"'),
       `stderr should name unknown value and expected backends: ${res.stderr}`
     );
   });

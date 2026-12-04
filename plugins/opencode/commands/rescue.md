@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the OpenCode rescue subagent
-argument-hint: "[--background|--wait] [--resume|--fresh] [--model <provider/model>] [--agent <coder|reviewer|adversary>] [--backend <opencode|agy>] [--review-rounds <n>] [what OpenCode should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume|--fresh] [--model <provider/model>] [--agent <coder|reviewer|adversary>] [--backend <opencode|agy|codex>] [--review-rounds <n>] [what OpenCode should investigate, solve, or continue]"
 context: fork
 allowed-tools: Bash(node:*)
 ---
@@ -44,7 +44,7 @@ Operating rules:
 - Do not ask the subagent to inspect files, monitor progress, poll `/opencode:status`, fetch `/opencode:result`, call `/opencode:cancel`, summarize output, or do follow-up work of its own.
 - Leave `--agent` unset unless the user explicitly asks for a specific seat (reviewer or adversary). The rescue subagent injects `coder` when unset. Never pass `build` or `plan`, which are opencode's built-ins and carry none of a configured seat's model, variant, temperature, or system prompt.
 - Leave the model unset unless the user explicitly asks for one.
-- Leave `--backend` unset unless the user explicitly asks for a specific backend (opencode or agy).
+- Leave `--backend` unset unless the user explicitly asks for a specific backend (opencode, agy, or codex).
 - Leave `--resume` and `--fresh` in the forwarded request. The subagent handles that routing when it builds the `task` command.
 - If the helper reports that OpenCode is missing or unauthenticated, stop and tell the user to run `/opencode:setup`.
 - If the user did not supply a request, ask what OpenCode should investigate or fix.

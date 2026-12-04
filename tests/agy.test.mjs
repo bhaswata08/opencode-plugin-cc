@@ -391,7 +391,7 @@ describe("backend selection", () => {
   });
 
   it("throws on unknown values", () => {
-    setEnv({ OPENCODE_BACKEND: "codex" });
+    setEnv({ OPENCODE_BACKEND: "bogus" });
     assert.throws(() => resolveBackendName(), /Unknown OPENCODE_BACKEND/);
   });
 
@@ -411,7 +411,7 @@ describe("backend selection", () => {
     assert.equal(validateBackend(undefined), undefined);
     assert.throws(
       () => validateBackend("unknown", "--backend"),
-      /Unknown --backend="unknown" \(expected "opencode" or "agy"\)/,
+      /Unknown --backend="unknown" \(expected "opencode" or "agy" or "codex"\)/,
     );
   });
 

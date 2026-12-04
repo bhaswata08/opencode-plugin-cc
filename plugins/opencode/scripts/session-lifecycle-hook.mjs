@@ -4,7 +4,7 @@
 // Called on SessionStart and SessionEnd events to manage the OpenCode server.
 
 import process from "node:process";
-import { isServerRunning, resolveBackendName } from "./lib/backend.mjs";
+import { isServerRunning, resolveBackendName, isCliBackend } from "./lib/backend.mjs";
 import { resolveWorkspace } from "./lib/workspace.mjs";
 import { loadState } from "./lib/state.mjs";
 
@@ -17,7 +17,8 @@ async function main() {
     // Check if the active backend is available (but don't auto-start it)
     const running = await isServerRunning();
     if (running) {
-      const label = resolveBackendName() === "agy" ? "agy CLI" : "OpenCode server";
+      const backend = resolveBackendName();
+      const label = isCliBackend(backend) ? `${backend} CLI` : "OpenCode server";
       process.stderr.write(`[opencode-companion] ${label} detected.\n`);
     }
   }

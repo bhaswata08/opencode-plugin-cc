@@ -65,11 +65,26 @@
 // denied by the allow-list, failing the run. The workspace policy text below
 // states the absolute root directly instead and never uses that phrasing.
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  EXIT_DRAIN_GRACE_MS,
+  needsWindowsShell,
+  resolveCapTimeoutMs,
+  resolveIdleTimeoutMs,
+  resolveMaxIdleExtensions,
+  tailLines,
+  countChildren,
+  killWithEscalation,
+  formatTimeoutDuration,
+  waitForProcess,
+  runCliBinary,
+  createIdleWatchdog,
+  createProcTracker,
+} from "./cli-process.mjs";
 import { getChangedFiles, getUntrackedFiles } from "./git.mjs";
 // Progress-line formatters live in the shared progress.mjs so the opencode
 // transport emits the same line shapes. Re-exported here so existing
@@ -77,9 +92,15 @@ import { getChangedFiles, getUntrackedFiles } from "./git.mjs";
 import { formatToolDetail, formatProgressEvent } from "./progress.mjs";
 import { withSeatPrompt } from "./seat-prompt.mjs";
 
-export { formatToolDetail, formatProgressEvent };
-
-const IS_WINDOWS = process.platform === "win32";
+export {
+  formatToolDetail,
+  formatProgressEvent,
+  EXIT_DRAIN_GRACE_MS,
+  countChildren,
+  killWithEscalation,
+  formatTimeoutDuration,
+  waitForProcess,
+};
 
 // ---------------------------------------------------------------------------
 // Env conventions (mirror the OPENCODE_*_TIMEOUT_MS pattern)
@@ -89,37 +110,17 @@ function agyBinary() {
   return process.env.AGY_BINARY || "agy";
 }
 
-// Windows shell note (verified reasoning, F2): agy is a native binary, not an
-// npm shim (unlike `opencode`, which needs shell:true to reach its .cmd
-// wrapper). `shell: true` on win32 makes node join argv into a single string
-// with NO quoting, so every multi-line prompt (every prompt after
-// withAgyPolicy appends the policy text) gets shattered - --print only
-// captures the first token and agy hard-errors on the rest. It also means
-// proc.kill() kills cmd.exe, not agy, leaking the real process past the
-// timeout escalation and abortSession. Only shell out when AGY_BINARY is
-// itself a script that requires it (.cmd/.bat/.ps1, e.g. a user override);
-// plain "agy" (native .exe) is spawned directly so argv quoting and kill()
-// both work correctly.
-function needsWindowsShell(bin) {
-  if (process.platform !== "win32") return false;
-  return /\.(cmd|bat|ps1)$/i.test(bin);
-}
-
 // Absolute safety cap for one --print invocation. Defaults to the opencode
 // prompt cap so both backends share one knob; AGY_PRINT_TIMEOUT_MS overrides
 // per-backend. Passed to agy as --print-timeout AND enforced client-side by
 // killing the child. The wall-clock cap is now a loose backstop; the idle
 // watchdog is the stall detector.
 function printTimeoutMs(opts = {}) {
-  if (opts.timeoutMs !== undefined) {
-    const v = Number(opts.timeoutMs);
-    if (Number.isFinite(v) && v > 0) return v;
-  }
-  const v = Number(process.env.AGY_PRINT_TIMEOUT_MS);
-  if (Number.isFinite(v) && v > 0) return v;
-  const fallback = Number(process.env.OPENCODE_PROMPT_TIMEOUT_MS);
-  if (Number.isFinite(fallback) && fallback > 0) return fallback;
-  return 14_400_000;
+  return resolveCapTimeoutMs(
+    opts.timeoutMs,
+    ["AGY_PRINT_TIMEOUT_MS", "OPENCODE_PROMPT_TIMEOUT_MS"],
+    14_400_000,
+  );
 }
 
 // Idle timeout for an agy run: how long without ANY stream output before
@@ -127,19 +128,11 @@ function printTimeoutMs(opts = {}) {
 // OPENCODE_IDLE_TIMEOUT_MS; defaults to 10 minutes (600_000 ms).
 // A value of 0 or non-finite disables the idle watchdog.
 function idleTimeoutMs(opts = {}) {
-  if (opts.idleTimeoutMs !== undefined) {
-    const v = Number(opts.idleTimeoutMs);
-    return Number.isFinite(v) && v > 0 ? v : 0;
-  }
-  if (process.env.AGY_IDLE_TIMEOUT_MS !== undefined) {
-    const v = Number(process.env.AGY_IDLE_TIMEOUT_MS);
-    return Number.isFinite(v) && v > 0 ? v : 0;
-  }
-  if (process.env.OPENCODE_IDLE_TIMEOUT_MS !== undefined) {
-    const v = Number(process.env.OPENCODE_IDLE_TIMEOUT_MS);
-    return Number.isFinite(v) && v > 0 ? v : 0;
-  }
-  return 600_000;
+  return resolveIdleTimeoutMs(
+    opts.idleTimeoutMs,
+    ["AGY_IDLE_TIMEOUT_MS", "OPENCODE_IDLE_TIMEOUT_MS"],
+    600_000,
+  );
 }
 
 // Maximum consecutive idle extensions granted when agy has live descendant
@@ -148,19 +141,11 @@ function idleTimeoutMs(opts = {}) {
 // AGY_MAX_IDLE_EXTENSIONS overrides; falls back to OPENCODE_MAX_IDLE_EXTENSIONS;
 // defaults to 2. A value of 0 disables extensions.
 function maxIdleExtensions(opts = {}) {
-  if (opts.maxIdleExtensions !== undefined) {
-    const v = Number(opts.maxIdleExtensions);
-    return Number.isFinite(v) && v >= 0 ? v : 0;
-  }
-  if (process.env.AGY_MAX_IDLE_EXTENSIONS !== undefined) {
-    const v = Number(process.env.AGY_MAX_IDLE_EXTENSIONS);
-    return Number.isFinite(v) && v >= 0 ? v : 0;
-  }
-  if (process.env.OPENCODE_MAX_IDLE_EXTENSIONS !== undefined) {
-    const v = Number(process.env.OPENCODE_MAX_IDLE_EXTENSIONS);
-    return Number.isFinite(v) && v >= 0 ? v : 0;
-  }
-  return 2;
+  return resolveMaxIdleExtensions(
+    opts.maxIdleExtensions,
+    ["AGY_MAX_IDLE_EXTENSIONS", "OPENCODE_MAX_IDLE_EXTENSIONS"],
+    2,
+  );
 }
 
 function defaultModel() {
@@ -594,200 +579,8 @@ export function _resetAuthProbeCache() {
   keyringAuthConfirmed = false;
 }
 
-export const EXIT_DRAIN_GRACE_MS = 500;
-
-/**
- * Count descendant child processes of `pid`. Returns:
- *   -1 — feature unavailable (Windows, pgrep missing, etc.) — caller should skip check
- *    0 — no children
- *   >0 — that many children
- */
-export function countChildren(pid) {
-  if (!pid || IS_WINDOWS) return -1;
-  try {
-    const queue = [String(pid)];
-    const visited = new Set([String(pid)]);
-    let total = 0;
-    while (queue.length > 0) {
-      const parent = queue.shift();
-      const r = spawnSync("pgrep", ["-P", parent], {
-        encoding: "utf8",
-        timeout: 2000,
-      });
-      if (r.error) return total > 0 ? total : -1;
-      const out = (r.stdout || "").trim();
-      if (!out) continue;
-      const pids = out.split("\n").map((l) => l.trim()).filter(Boolean);
-      for (const childPid of pids) {
-        if (!visited.has(childPid)) {
-          visited.add(childPid);
-          queue.push(childPid);
-          total++;
-        }
-      }
-    }
-    return total;
-  } catch {
-    return -1;
-  }
-}
-
-export function killWithEscalation(proc, onHardKill = null) {
-  try { proc.kill("SIGTERM"); } catch { /* already gone */ }
-  // Escalate so a wedged child cannot outlive the timeout. Unref'd:
-  // the primary close/error handlers below already settle the wait.
-  const esc = setTimeout(() => {
-    try { proc.kill("SIGKILL"); } catch { /* already gone */ }
-    if (onHardKill) {
-      const hard = setTimeout(onHardKill, 2_000);
-      hard.unref?.();
-    }
-  }, 10_000);
-  esc.unref?.();
-  return () => clearTimeout(esc);
-}
-
-export function formatTimeoutDuration(ms) {
-  const n = Number(ms);
-  if (!Number.isFinite(n) || n <= 0) return "0ms";
-  if (n >= 3_600_000 && n % 3_600_000 === 0) {
-    return `${n / 3_600_000}h`;
-  }
-  if (n >= 60_000 && n % 60_000 === 0) {
-    return `${n / 60_000}m`;
-  }
-  if (n >= 1000 && n % 1000 === 0) {
-    return `${n / 1000}s`;
-  }
-  if (n >= 3_600_000) {
-    const hours = (n / 3_600_000).toFixed(1).replace(/\.0$/, "");
-    return `${hours}h`;
-  }
-  if (n >= 60_000) {
-    const mins = (n / 60_000).toFixed(1).replace(/\.0$/, "");
-    return `${mins}m`;
-  }
-  if (n >= 1000) {
-    const secs = (n / 1000).toFixed(1).replace(/\.0$/, "");
-    return `${secs}s`;
-  }
-  return `${n}ms`;
-}
-
-export function waitForProcess(proc, {
-  timeoutMs = printTimeoutMs(),
-  graceMs = EXIT_DRAIN_GRACE_MS,
-  onTimeout = null,
-} = {}) {
-  return new Promise((resolve) => {
-    let settled = false;
-    let exitCode = null;
-    let timer = null;
-    let graceTimer = null;
-
-    function settle(code) {
-      if (settled) return;
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (graceTimer) {
-        clearTimeout(graceTimer);
-        graceTimer = null;
-      }
-      resolve(code ?? 1);
-    }
-
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        try { onTimeout?.(); } catch {}
-        killWithEscalation(proc, () => settle(1));
-      }, timeoutMs);
-    }
-
-    if (proc.exitCode !== null || proc.signalCode !== null) {
-      exitCode = proc.exitCode ?? (proc.signalCode ? 1 : 0);
-      graceTimer = setTimeout(() => {
-        settle(exitCode);
-      }, graceMs);
-      graceTimer.unref?.();
-    } else {
-      proc.on("exit", (code, signal) => {
-        exitCode = code ?? (signal ? 1 : 0);
-        graceTimer = setTimeout(() => {
-          settle(exitCode);
-        }, graceMs);
-        graceTimer.unref?.();
-      });
-    }
-
-    proc.on("close", (code) => {
-      settle(code ?? exitCode ?? 0);
-    });
-
-    proc.on("error", () => {
-      settle(1);
-    });
-  });
-}
-
-export function runBinary(args, { timeoutMs = 15_000 } = {}) {
-  const bin = agyBinary();
-  return new Promise((resolve) => {
-    const proc = spawn(bin, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      shell: needsWindowsShell(bin),
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let exitCode = null;
-    let graceTimer = null;
-
-    const timer = setTimeout(() => {
-      try { proc.kill("SIGKILL"); } catch { /* already gone */ }
-      settle(1, `${stderr}\n(timed out after ${timeoutMs}ms)`);
-    }, timeoutMs);
-
-    function settle(code, errText) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (graceTimer) {
-        clearTimeout(graceTimer);
-        graceTimer = null;
-      }
-      resolve({
-        stdout,
-        stderr: errText !== undefined ? errText : stderr,
-        exitCode: code ?? 1,
-      });
-    }
-
-    proc.stdout.on("data", (d) => (stdout += d));
-    proc.stderr.on("data", (d) => (stderr += d));
-
-    if (proc.exitCode !== null || proc.signalCode !== null) {
-      exitCode = proc.exitCode ?? (proc.signalCode ? 1 : 0);
-      graceTimer = setTimeout(() => settle(exitCode), EXIT_DRAIN_GRACE_MS);
-      graceTimer.unref?.();
-    } else {
-      proc.on("exit", (code, signal) => {
-        exitCode = code ?? (signal ? 1 : 0);
-        graceTimer = setTimeout(() => settle(exitCode), EXIT_DRAIN_GRACE_MS);
-        graceTimer.unref?.();
-      });
-    }
-
-    proc.on("close", (code) => {
-      settle(code ?? exitCode ?? 0);
-    });
-
-    proc.on("error", (err) => {
-      settle(1, String(err));
-    });
-  });
+export function runBinary(args, opts) {
+  return runCliBinary(agyBinary(), args, opts);
 }
 
 /**
@@ -871,28 +664,7 @@ export async function ensureServer() {
 // leave the real process running. Fix: track only by the requested id, one
 // entry per key, so a finished run is fully gone once untracked and a
 // resume's live entry is the only thing `req:<id>` can ever point at.
-const inflight = new Map();
-
-function trackProc(key, proc) {
-  const entry = { proc, requestedId: key, startedAt: Date.now() };
-  inflight.set(`req:${key ?? ""}`, entry);
-  return entry;
-}
-
-function untrack(entry) {
-  for (const [k, v] of inflight) {
-    if (v === entry) inflight.delete(k);
-  }
-}
-
-function findEntry(sessionId) {
-  return inflight.get(`req:${sessionId ?? ""}`) ?? null;
-}
-
-function tailLines(text, n = 10) {
-  const lines = String(text ?? "").split("\n").filter((l) => l.trim() !== "");
-  return lines.slice(-n).join("\n");
-}
+const tracker = createProcTracker();
 
 function deniedHint() {
   return (
@@ -1017,7 +789,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         env: { ...process.env },
         shell: needsWindowsShell(bin),
       });
-      const entry = trackProc(sessionId ?? null, proc);
+      const entry = tracker.track(sessionId ?? null, proc);
       let stdout = "";
       let stderr = "";
       let stdoutBuffer = "";
@@ -1026,49 +798,18 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       const progressCb = promptOpts.onProgress ?? promptOpts.log ?? defaultOnProgress;
 
       let killedBy = null;
-      let lastActivity = Date.now();
-      let idleExtensionsUsed = 0;
-      let idleTimer = null;
-
-      function checkIdle() {
-        if (killedBy) return;
-        const now = Date.now();
-        const timeSinceActivity = now - lastActivity;
-        if (timeSinceActivity < idleTimeout) {
-          const remaining = Math.max(1, idleTimeout - timeSinceActivity);
-          idleTimer = setTimeout(checkIdle, remaining);
-          idleTimer.unref?.();
-          return;
-        }
-
-        const rawChildren = countChildren(proc.pid);
-        const liveChildren = Math.max(0, rawChildren);
-        if (liveChildren > 0 && idleExtensionsUsed < maxExtensions) {
-          idleExtensionsUsed++;
-          lastActivity = Date.now();
-          const quietSec = Math.max(1, Math.floor(timeSinceActivity / 1000));
-          const msg = `agy idle watchdog: quiet for ${quietSec}s, but child process(es) alive (${liveChildren}); idle extension ${idleExtensionsUsed}/${maxExtensions}`;
-          if (progressCb) {
-            try { progressCb(msg); } catch {}
-          }
-          idleTimer = setTimeout(checkIdle, idleTimeout);
-          idleTimer.unref?.();
-        } else {
+      const watchdog = createIdleWatchdog(proc, {
+        idleTimeout,
+        maxExtensions,
+        label: "agy",
+        onProgress: progressCb,
+        onIdleKill: () => {
           killedBy = "IDLE_TIMEOUT";
-          killWithEscalation(proc);
-        }
-      }
-
-      if (idleTimeout > 0) {
-        idleTimer = setTimeout(checkIdle, idleTimeout);
-        idleTimer.unref?.();
-      }
+        },
+      });
 
       proc.stdout.on("data", (chunk) => {
-        lastActivity = Date.now();
-        // Extensions are per quiet stretch, not per run: a long job may run
-        // many slow commands, and each one gets the full allowance.
-        idleExtensionsUsed = 0;
+        watchdog.touchStdout();
         const str = chunk.toString();
         stdout += str;
         stdoutBuffer += str;
@@ -1100,7 +841,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         }
       });
       proc.stderr.on("data", (d) => {
-        lastActivity = Date.now();
+        watchdog.touchStderr();
         stderr += d;
       });
 
@@ -1108,13 +849,13 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         timeoutMs,
         onTimeout: () => {
           if (!killedBy) killedBy = "PRINT_TIMEOUT";
+          // Stop the idle check during the kill's grace window, or it can
+          // fire and relabel a wall-clock kill as IDLE_TIMEOUT.
+          watchdog.stop();
         },
       });
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
-      untrack(entry);
+      watchdog.stop();
+      tracker.untrack(entry);
 
       // Process any trailing buffered line after process exit
       if (stdoutBuffer.trim()) {
@@ -1258,14 +999,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
      * (see handleCancel), which covers the agy grandchild.
      * @param {string|null} id - conversation_id (may be null for never-started)
      */
-    abortSession: async (id) => {
-      const entry = findEntry(id);
-      if (!entry) return false;
-      try { entry.proc.kill("SIGTERM"); } catch { return false; }
-      const esc = setTimeout(() => { try { entry.proc.kill("SIGKILL"); } catch { /* already gone */ } }, 5_000);
-      esc.unref?.();
-      return true;
-    },
+    abortSession: async (id) => tracker.abort(id),
 
     /** `agy models`, shaped like opencode GET /provider ({connected:[ids]}). */
     listProviders: async () => {

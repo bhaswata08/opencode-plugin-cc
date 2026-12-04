@@ -69,7 +69,7 @@ Command selection:
 - If the forwarded request includes `--model`, pass it through to `task`.
 - Pass `--agent coder` unless the forwarded request names a different one. Without it the companion falls back to opencode's built-in `build` agent, which ignores the user's configured coder seat and its model.
 - If the forwarded request includes `--agent`, pass that through instead.
-- If the forwarded request includes `--backend`, pass it through to `task`.
+- If the forwarded request includes `--backend`, pass it through to `task` (`opencode`, `agy`, or `codex`).
 - If the forwarded request contains a line of the form `OPENCODE_MAX_CONCURRENT=<n>`, where `<n>` is a bare positive integer, remove that line from the task text and prefix the `task` command with it:
 
   ```

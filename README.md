@@ -146,7 +146,7 @@ The companion now reconciles this automatically:
   structured output.
 - `companion.mjs task` rejects any unrecognised `--flag` instead of folding it
   into the task text, so a typo fails fast rather than becoming the prompt. Pass
-  `--backend <opencode|agy>` to select the transport explicitly (defaults to
+  `--backend <opencode|agy|codex>` to select the transport explicitly (defaults to
   `OPENCODE_BACKEND` or `opencode`). Pass `--task-file <path>` to read the task
   text from a file, which avoids sending a multi-kilobyte brief through a shell
   argument. It cannot be combined with positional task text.
@@ -165,11 +165,17 @@ comes back.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OPENCODE_BACKEND` | `opencode` | Active transport: `opencode` (default) or `agy` |
+| `OPENCODE_BACKEND` | `opencode` | Active transport: `opencode` (default), `agy`, or `codex` |
 | `AGY_MODEL` | (unset) | Default agy model override (per-call `--model` wins) |
 | `AGY_PRINT_TIMEOUT_MS` | (opencode prompt cap) | `agy --print` absolute cap / loose backstop (falls back to `OPENCODE_PROMPT_TIMEOUT_MS`, default 14400000) |
 | `AGY_IDLE_TIMEOUT_MS` | `600000` | agy idle watchdog — no stream activity for this long → abort (falls back to `OPENCODE_IDLE_TIMEOUT_MS`) |
 | `AGY_MAX_IDLE_EXTENSIONS` | `2` | agy idle watchdog extensions granted when descendant processes are alive (falls back to `OPENCODE_MAX_IDLE_EXTENSIONS`) |
+| `CODEX_BINARY` | `codex` | codex binary override |
+| `CODEX_MODEL` | (unset) | Default codex model override (per-call `--model` wins) |
+| `CODEX_EFFORT` | (unset) | Default codex reasoning effort (`low\|medium\|high\|xhigh\|max`) |
+| `CODEX_EXEC_TIMEOUT_MS` | (opencode prompt cap) | `codex exec` absolute cap / loose backstop (falls back to `OPENCODE_PROMPT_TIMEOUT_MS`, default 14400000) |
+| `CODEX_IDLE_TIMEOUT_MS` | `600000` | codex idle watchdog — no stream activity for this long → abort (falls back to `OPENCODE_IDLE_TIMEOUT_MS`) |
+| `CODEX_MAX_IDLE_EXTENSIONS` | `2` | codex idle watchdog extensions granted when descendant processes are alive (falls back to `OPENCODE_MAX_IDLE_EXTENSIONS`) |
 | `OPENCODE_REQUEST_TIMEOUT_MS` | `1800000` | Per-HTTP-request abort timeout |
 | `OPENCODE_PROMPT_TIMEOUT_MS` | `14400000` | `sendPrompt` absolute cap (races the 5-min server body-close) |
 | `OPENCODE_IDLE_TIMEOUT_MS` | `900000` | Session idle watchdog — no activity for this long → abort |

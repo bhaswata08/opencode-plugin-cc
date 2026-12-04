@@ -120,8 +120,10 @@ const TRANSPORT_PATTERNS = [
   // status text, so synthetic's 429 arrives as "Too Many Requests" with no code.
   /too many requests/i,
   /overloaded/i,
-  /model[^.]{0,40}\b(not found|unavailable|unsupported|does not exist|unknown)\b/i,
+  /model[^.]{0,40}\b(not found|unavailable|unsupported|not supported|does not exist|unknown)\b/i,
   /no such model/i,
+  // TODO: add Codex CLI specific quota/rate-limit error phrasing once captured from a live run
+  // (generic rate-limit / quota / 429 / too-many-requests patterns above already match standard wording).
   // retired model: the provider reports end-of-life and refuses to serve it
   /end of life/i,
   /no longer available/i,
@@ -279,7 +281,11 @@ export async function runWithFallback({
   // a socket blip on the same target really is worth one retry. An `agent`
   // swap is always allowed through: it carries a different model with it.
   const primaryModel =
-    primaryBackend === "agy" ? process.env.AGY_MODEL || model : model;
+    primaryBackend === "agy"
+      ? process.env.AGY_MODEL || model
+      : primaryBackend === "codex"
+        ? process.env.CODEX_MODEL || model
+        : model;
   if (
     !fb.agent &&
     fallbackBackend === primaryBackend &&
@@ -297,6 +303,8 @@ export async function runWithFallback({
   if (fb.backend) process.env.OPENCODE_BACKEND = fb.backend;
   const previousAgyModel = process.env.AGY_MODEL;
   if (fb.backend === "agy" && fb.model) process.env.AGY_MODEL = fb.model;
+  const previousCodexModel = process.env.CODEX_MODEL;
+  if (fb.backend === "codex" && fb.model) process.env.CODEX_MODEL = fb.model;
 
   log(
     `Primary unreachable (${firstError.message}). Falling back to ` +
@@ -333,5 +341,7 @@ export async function runWithFallback({
     else process.env.OPENCODE_BACKEND = previousBackend;
     if (previousAgyModel === undefined) delete process.env.AGY_MODEL;
     else process.env.AGY_MODEL = previousAgyModel;
+    if (previousCodexModel === undefined) delete process.env.CODEX_MODEL;
+    else process.env.CODEX_MODEL = previousCodexModel;
   }
 }

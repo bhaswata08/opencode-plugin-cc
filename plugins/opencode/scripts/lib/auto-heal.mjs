@@ -23,6 +23,7 @@ import path from "node:path";
 
 import { ensureDir } from "./fs.mjs";
 import { upsertJob, jobDataPath } from "./state.mjs";
+import { isCliBackend } from "./backend.mjs";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:4096";
 const STRICT_TERMINAL = process.env.OPENCODE_STRICT_TERMINAL === "1";
@@ -224,11 +225,11 @@ export async function autoHealJob(workspace, job, opts = {}) {
     return { job, action: "skip", reason: `status=${job.status} not healable` };
   }
 
-  // Agy backend: there is no server session to probe (agy is CLI print mode
-  // only), so reconcile from worker liveness alone. A live worker means the
-  // --print child may still be running; a dead worker with no terminal state
-  // means the result is unrecoverable.
-  if ((job.backend ?? "opencode") === "agy") {
+  // CLI backends (agy, codex): there is no server session to probe, so
+  // reconcile from worker liveness alone. A live worker means the CLI child
+  // may still be running; a dead worker with no terminal state means the
+  // result is unrecoverable.
+  if (isCliBackend(job.backend ?? "opencode")) {
     return autoHealAgyJob(workspace, job, opts);
   }
 
@@ -379,8 +380,9 @@ export async function autoHealAgyJob(workspace, job, opts = {}) {
   if (idleMs < STALE_IDLE_MS) {
     return { job, action: "skip", reason: `idle ${Math.floor(idleMs / 1000)}s < ${STALE_IDLE_MS / 1000}s threshold` };
   }
+  const backendName = job.backend ?? "agy";
   const errMsg = withSavedOutputNote(
-    "task-worker exited without result (agy backend: no server session to reconcile)",
+    `task-worker exited without result (${backendName} backend: no server session to reconcile)`,
     job,
   );
   if (dryRun) {
