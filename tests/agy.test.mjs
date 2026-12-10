@@ -22,6 +22,7 @@ import {
   buildAgyPrompt,
   workspacePolicy,
   denyListPreflight,
+  sandboxDecision,
   AGY_TOOL_POLICY,
   AGY_SCOPED_ALLOWLIST,
   AGY_ALLOWLIST_DOC,
@@ -130,6 +131,15 @@ describe("agy buildPrintArgs", () => {
     const i = args.indexOf("--mode");
     assert.ok(i !== -1);
     assert.equal(args[i + 1], "plan");
+  });
+
+  it("passes --sandbox only when asked, and before --print", () => {
+    const off = buildPrintArgs("hi", { timeoutMs: 60000 });
+    assert.equal(off.includes("--sandbox"), false);
+    const on = buildPrintArgs("hi", { sandbox: true, timeoutMs: 60000 });
+    const i = on.indexOf("--sandbox");
+    assert.ok(i !== -1 && i < on.indexOf("--print"));
+    assert.ok(on.includes("--dangerously-skip-permissions"));
   });
 
   it("omits --conversation for fresh sessions, adds it on resume", () => {
@@ -1594,5 +1604,30 @@ describe("buildAgyPrompt", () => {
   it("is idempotent, so a fallback retry does not stack the seat prompt", () => {
     const once = buildAgyPrompt("Fix the parser.", { agent: "coder" });
     assert.equal(buildAgyPrompt(once, { agent: "coder" }), once);
+  });
+});
+
+describe("agy sandboxDecision", () => {
+  const nixRule = { allow: ["command(ls)", "read_file(/nix/store)"] };
+  const noRule = { allow: ["command(ls)"] };
+
+  it("enables the sandbox on a Nix machine with read_file(/nix/store)", () => {
+    const d = sandboxDecision(nixRule, { env: {}, nixStore: true });
+    assert.equal(d.sandbox, true);
+  });
+
+  it("keeps it off on a Nix machine without the store mount rule", () => {
+    const d = sandboxDecision(noRule, { env: {}, nixStore: true });
+    assert.equal(d.sandbox, false);
+    assert.match(d.reason, /read_file\(\/nix\/store\)/);
+  });
+
+  it("enables it on a non-Nix machine without any rule", () => {
+    assert.equal(sandboxDecision(noRule, { env: {}, nixStore: false }).sandbox, true);
+  });
+
+  it("honours AGY_SANDBOX=0 and AGY_SANDBOX=1", () => {
+    assert.equal(sandboxDecision(nixRule, { env: { AGY_SANDBOX: "0" }, nixStore: true }).sandbox, false);
+    assert.equal(sandboxDecision(noRule, { env: { AGY_SANDBOX: "1" }, nixStore: true }).sandbox, true);
   });
 });

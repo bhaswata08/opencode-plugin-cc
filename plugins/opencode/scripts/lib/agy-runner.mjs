@@ -366,6 +366,7 @@ export function msToGoDuration(ms) {
  * @param {string} [opts.conversationId] - resume via --conversation
  * @param {string} [opts.jsonSchema] - raw --json-schema value
  * @param {number} [opts.timeoutMs]
+ * @param {boolean} [opts.sandbox] - pass --sandbox (see sandboxDecision)
  * @returns {string[]}
  */
 export function buildPrintArgs(promptText, opts = {}) {
@@ -382,13 +383,18 @@ export function buildPrintArgs(promptText, opts = {}) {
   // allow-listed cancels the whole run. The floor is permissions.deny, which
   // this flag does NOT override (verified against 1.1.19), and
   // denyListPreflight refuses to launch when that list is empty.
-  //
-  // Deliberately NOT passing --sandbox. The sandbox does not start on every
-  // machine, and when it fails while this flag is set, agy auto-approves the
-  // bypass and runs the command unsandboxed instead of refusing. Without the
-  // flag it correctly fails closed. So --sandbox plus this flag is worse than
-  // either alone, and it must stay out until a startup check can gate it.
   args.push("--dangerously-skip-permissions");
+  // The terminal sandbox, when sandboxDecision() says it can start. Verified
+  // against agy 1.5.21 with this flag set (2026-12-10): commands get their own
+  // network namespace behind agy's proxy, ~/.ssh, ~/.config, credentials and
+  // agy's own state are masked, and the deny list still applies. $HOME stays
+  // writable under the skip flag, which agy widens the mounts for.
+  //
+  // If the sandbox fails to start while the skip flag is set, agy
+  // auto-approves running the command unsandboxed, so a broken sandbox costs
+  // nothing over omitting the flag. sandboxDecision() keeps it off where it is
+  // known not to start, so the job log does not claim isolation it lacks.
+  if (opts.sandbox) args.push("--sandbox");
   args.push("--print-timeout", msToGoDuration(opts.timeoutMs ?? printTimeoutMs()));
   if (opts.conversationId) args.push("--conversation", opts.conversationId);
   if (opts.jsonSchema) args.push("--json-schema", opts.jsonSchema);
@@ -526,6 +532,42 @@ export function denyListPreflight(settings) {
     );
   }
   return null;
+}
+
+/**
+ * Decide whether to pass --sandbox.
+ *
+ * agy's sandbox builds a new root from FHS paths (/bin, /usr, /lib64, /etc)
+ * and re-execs agy inside it. On NixOS agy's ELF interpreter lives in
+ * /nix/store, which is not mounted, so the re-exec dies with
+ * `sbox: exec /proc/self/exe: ENOENT` and agy reports "connecting to sandbox
+ * server: connection reset by peer". A `read_file(/nix/store)` allow rule
+ * becomes a read-only bind mount and fixes it, so on a Nix machine the
+ * sandbox is used only when that rule is present.
+ *
+ * AGY_SANDBOX=0 turns it off; AGY_SANDBOX=1 forces it on.
+ *
+ * @param {{ allow: string[] }} settings
+ * @param {{ env?: NodeJS.ProcessEnv, nixStore?: boolean }} [ctx]
+ * @returns {{ sandbox: boolean, reason: string }}
+ */
+export function sandboxDecision(settings, ctx = {}) {
+  const env = ctx.env ?? process.env;
+  const flag = String(env.AGY_SANDBOX ?? "").trim().toLowerCase();
+  if (["0", "false", "off", "no"].includes(flag)) {
+    return { sandbox: false, reason: "disabled by AGY_SANDBOX" };
+  }
+  if (["1", "true", "on", "yes"].includes(flag)) {
+    return { sandbox: true, reason: "forced by AGY_SANDBOX" };
+  }
+  const nixStore = ctx.nixStore ?? fs.existsSync("/nix/store");
+  if (nixStore && !settings.allow.some((r) => /^read_file\(\/nix\/store\/?\)$/.test(r))) {
+    return {
+      sandbox: false,
+      reason: "Nix store present but permissions.allow lacks read_file(/nix/store); the sandbox cannot start",
+    };
+  }
+  return { sandbox: true, reason: "enabled" };
 }
 
 function authTokenPresent() {
@@ -757,8 +799,10 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       // Fail closed before spawning: buildPrintArgs passes
       // --dangerously-skip-permissions, and permissions.deny is the only floor
       // left under it.
-      const preflightError = denyListPreflight(readAgySettings());
+      const agySettings = readAgySettings();
+      const preflightError = denyListPreflight(agySettings);
       if (preflightError) throw new Error(preflightError);
+      const sandbox = sandboxDecision(agySettings);
 
       if (directory) ensureWorkspaceGeminiignore(directory);
 
@@ -778,6 +822,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         jsonSchema: promptOpts.jsonSchema,
         outputFormat: promptOpts.outputFormat,
         timeoutMs,
+        sandbox: sandbox.sandbox,
       });
 
       const startedAt = Date.now();
@@ -796,6 +841,11 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       let learnedConversationId = sessionId ?? null;
       const seenSteps = new Set();
       const progressCb = promptOpts.onProgress ?? promptOpts.log ?? defaultOnProgress;
+      if (progressCb) {
+        try {
+          progressCb(`agy terminal sandbox: ${sandbox.sandbox ? "on" : "off"} (${sandbox.reason})`);
+        } catch { /* ignore logging failures */ }
+      }
 
       let killedBy = null;
       const watchdog = createIdleWatchdog(proc, {
