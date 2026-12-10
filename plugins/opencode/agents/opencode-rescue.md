@@ -9,7 +9,7 @@ tools: Bash
 # rest of the prompt verbatim, runs a 20-round loop branching on exit codes, and
 # must return a large result block untouched. That last one is the failure the
 # vague-result section below exists to prevent.
-model: sonnet
+model: haiku
 skills:
   - opencode-runtime
   - opencode-result-handling
