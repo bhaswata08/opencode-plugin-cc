@@ -51,8 +51,8 @@ export const FALLBACKS = {
  */
 export const SEAT_DEFAULTS = {
   coder: { backend: "agy", model: "gemini-4-hydrogen-high" },
-  reviewer: { backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" },
-  adversary: { backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" },
+  reviewer: { backend: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+  adversary: { backend: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
 };
 
 /**

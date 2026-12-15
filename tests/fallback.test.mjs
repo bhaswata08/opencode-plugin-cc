@@ -69,7 +69,7 @@ test("coder's primary seat default is agy, gemini-4-hydrogen-high", () => {
 
 test("read-only seats default to Codex Astra at xhigh", () => {
   for (const seat of ["reviewer", "adversary"]) {
-    assert.deepEqual(SEAT_DEFAULTS[seat], { backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" });
+    assert.deepEqual(SEAT_DEFAULTS[seat], { backend: "codex", model: "gpt-6.3-astra", effort: "xhigh" });
     assert.equal(resolveSeatDefault(seat), SEAT_DEFAULTS[seat]);
   }
 });
@@ -80,7 +80,7 @@ test("resolveCommandRoute: an OPENCODE_BACKEND in the env beats the seat default
     delete process.env.OPENCODE_BACKEND;
     assert.deepEqual(resolveCommandRoute("reviewer"), {
       backend: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       effort: "xhigh",
     });
     assert.deepEqual(resolveCommandRoute("nonesuch"), {
@@ -232,7 +232,7 @@ test("a reviewer usage limit retries on agy without carrying over Codex effort",
   });
   assert.equal(out.usedFallback, true);
   assert.deepEqual(seen, [
-    { agent: "reviewer", backend: "codex", model: "gpt-6.2-astra", effort: "xhigh" },
+    { agent: "reviewer", backend: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
     { agent: "reviewer", backend: "agy", model: "gemini-4-hydrogen-xhigh", effort: undefined },
   ]);
 });
