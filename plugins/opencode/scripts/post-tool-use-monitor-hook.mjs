@@ -106,6 +106,18 @@ function extractResponseText(response) {
   if (typeof response === "object") {
     if (typeof response.result === "string") return response.result;
     if (typeof response.content === "string") return response.content;
+    // Claude Code's Bash response is {stdout, stderr, interrupted, ...}.
+    // The extraction regexes are line-anchored, so the text must keep its
+    // real newlines; JSON.stringify would escape them and match nothing.
+    if (typeof response.stdout === "string" || typeof response.stderr === "string") {
+      return [response.stdout, response.stderr].filter((s) => typeof s === "string").join("\n");
+    }
+    // Agent responses carry content blocks: [{type: "text", text}, ...].
+    if (Array.isArray(response.content)) {
+      return response.content
+        .map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : ""))
+        .join("\n");
+    }
     return JSON.stringify(response);
   }
   return String(response);

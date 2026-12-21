@@ -89,6 +89,33 @@ describe("post-tool-use-monitor-hook", () => {
     assert.ok(parsed.hookSpecificOutput.additionalContext.includes(id));
   });
 
+  it("extracts the dispatch line from Claude Code's real Bash response object", () => {
+    // Claude Code hands PostToolUse a Bash response as {stdout, stderr, ...},
+    // not a string. Stringifying it escaped the newlines, so the
+    // line-anchored DISPATCH_RE never matched a real dispatch.
+    const id = "task-mxx88ywz-3f87po";
+    const out = runHook({
+      tool_name: "Bash",
+      tool_response: {
+        stdout: `OpenCode task started in background: ${id}\nCheck \`/opencode:status\` for progress.`,
+        stderr: "",
+        interrupted: false,
+        isImage: false,
+      },
+    });
+    assert.ok(JSON.parse(out).hookSpecificOutput.additionalContext.includes(id));
+  });
+
+  it("extracts a result header from an Agent response with text content blocks", () => {
+    const id = generateJobId("task");
+    const block = renderResult({ id, type: "task", status: "running", elapsed: "3s" }, { rendered: "x" });
+    const out = runHook({
+      tool_name: "Agent",
+      tool_response: { status: "completed", content: [{ type: "text", text: block }] },
+    });
+    assert.ok(JSON.parse(out).hookSpecificOutput.additionalContext.includes(id));
+  });
+
   it("extracts a rendered result block header (Agent path)", () => {
     const id = generateJobId("task");
     const block = renderResult(

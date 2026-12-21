@@ -17,6 +17,25 @@ describe("renderStatus", () => {
     assert.ok(output.includes("task-1"));
     assert.ok(output.includes("investigating"));
   });
+
+  it("renders a single finished job passed only in recent (status <id>)", () => {
+    const output = renderStatus({
+      running: [],
+      latestFinished: null,
+      recent: [{ id: "task-1", type: "task", status: "completed", elapsed: "8m" }],
+    });
+    assert.ok(output.includes("task-1"));
+    assert.ok(output.includes("completed"));
+    assert.ok(!output.includes("No OpenCode jobs"));
+  });
+
+  it("does not repeat latestFinished under Recent Jobs", () => {
+    const a = { id: "task-a", type: "task", status: "completed", elapsed: "1m" };
+    const b = { id: "task-b", type: "task", status: "failed", elapsed: "2m" };
+    const output = renderStatus({ running: [], latestFinished: a, recent: [a, b] });
+    assert.equal(output.split("task-a").length - 1, 1);
+    assert.ok(output.includes("task-b"));
+  });
 });
 
 describe("renderReview", () => {

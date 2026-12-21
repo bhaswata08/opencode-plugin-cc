@@ -30,9 +30,12 @@ export function renderStatus(snapshot) {
     lines.push("");
   }
 
-  if (snapshot.recent.length > 1) {
+  // recent[0] is latestFinished in a workspace snapshot, but `status <id>`
+  // passes its one job in recent with no latestFinished.
+  const others = snapshot.recent.filter((j) => j.id !== snapshot.latestFinished?.id);
+  if (others.length > 0) {
     lines.push("## Recent Jobs\n");
-    for (const j of snapshot.recent.slice(1)) {
+    for (const j of others) {
       lines.push(`- **${j.id}** (${j.type}) — ${j.status} — ${j.elapsed}`);
     }
     lines.push("");
