@@ -98,15 +98,19 @@ const TRANSPORT_PATTERNS = [
   /\bECONNREFUSED\b|\bECONNRESET\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bEPIPE\b/i,
   /socket hang up/i,
   /fetch failed/i,
-  // the CLI itself is missing or will not start
+  // the CLI itself is missing, unauthenticated, or will not start
   /spawn\s+\S+\s+ENOENT/i,
   /\bEACCES\b/i,
+  /backend not ready/i,
+  /not logged in/i,
+  /\bunauthenticated\b|not authenticated/i,
+  /binary not usable/i,
   // provider said no: auth, quota, overload, or the model does not exist
   /returned\s+(401|403|404|408|409|410|429|5\d\d)\b/,
   /\b(401|403|429|500|502|503|504)\b.*\b(unauthorized|forbidden|rate|quota|overloaded|unavailable|internal)\b/i,
   /rate[\s_-]?limit/i,
-  // Codex's ChatGPT plan message ("You've hit your usage limit ...").
-  // The wording is unverified until captured in a live run.
+  // Codex's ChatGPT plan message ("You've hit your usage limit. Upgrade to
+  // Pro ..."), captured live 2026-12-14 and confirmed to fall back.
   /usage limit/i,
   /\bquota\b/i,
   // HTTP 429's reason phrase. The AI SDK's AI_APICallError carries only the
@@ -152,6 +156,13 @@ export function isExhaustionFailure(err) {
   return EXHAUSTION_PATTERNS.some((re) => re.test(msg));
 }
 
+const NON_TRANSPORT_CLI_STATUSES = new Set([
+  "IDLE_TIMEOUT",
+  "PRINT_TIMEOUT",
+  "EXEC_TIMEOUT",
+  "JOB_TIMEOUT",
+]);
+
 /**
  * Does this failure mean the model was unreachable, rather than that the agent
  * ran and produced a bad result?
@@ -160,11 +171,18 @@ export function isExhaustionFailure(err) {
  */
 export function isTransportFailure(err) {
   if (!err) return false;
+  if (NON_TRANSPORT_CLI_STATUSES.has(err.agyStatus) || NON_TRANSPORT_CLI_STATUSES.has(err.codexStatus)) {
+    return false;
+  }
   // A caller-side timeout means we never got an answer, whoever's fault it is.
   if (err.name === "AbortError") return true;
   const code = err.code || err.cause?.code || "";
   if (/^E[A-Z]+$/.test(String(code))) return true;
-  const msg = String(err.message ?? err);
+  // Classify on the terminal error only, ignoring trailing diagnostic
+  // [stderr: ...] / [partial: ...] blocks so an earlier socket blip in stderr
+  // never turns an idle timeout or bad result into a fallback.
+  const msg = String(err.message ?? err)
+    .replace(/\s*\[(?:stderr|partial):[\s\S]*$/i, "");
   return TRANSPORT_PATTERNS.some((re) => re.test(msg));
 }
 
@@ -221,6 +239,8 @@ export async function runWithFallback({
   effort,
   backend,
   connect,
+  beforeFallback,
+  deadline,
   log = () => {},
 }) {
   const primaryBackend = backend ?? process.env.OPENCODE_BACKEND ?? "opencode";
@@ -246,6 +266,31 @@ export async function runWithFallback({
   if (!isTransportFailure(firstError)) {
     log(`No fallback: ${firstError.message} is a result, not a transport failure.`);
     throw firstError;
+  }
+
+  if (fb && beforeFallback) {
+    const refuseReason = await beforeFallback();
+    if (refuseReason) {
+      const msg = `No fallback: ${refuseReason}; refusing to run fallback after primary failed (${firstError.message}).`;
+      log(msg);
+      const err = new Error(msg);
+      err.cause = firstError;
+      if (firstError.conversationId) err.conversationId = firstError.conversationId;
+      if (firstError.threadId) err.threadId = firstError.threadId;
+      if (firstError.backend) err.backend = firstError.backend;
+      throw err;
+    }
+  }
+
+  if (fb && Number.isFinite(deadline) && Date.now() >= deadline) {
+    const msg = `No fallback: whole-job deadline exceeded after primary failed (${firstError.message}).`;
+    log(msg);
+    const err = new Error(msg);
+    err.cause = firstError;
+    if (firstError.conversationId) err.conversationId = firstError.conversationId;
+    if (firstError.threadId) err.threadId = firstError.threadId;
+    if (firstError.backend) err.backend = firstError.backend;
+    throw err;
   }
 
   const blocked = fallbackBlockedReason(fb);

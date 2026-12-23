@@ -15,12 +15,14 @@
 //         -- <SESSION_ID> <prompt>
 //     (`codex exec resume` does not accept -C or -s; cwd is set on spawn and
 //     the sandbox goes in as `-c sandbox_mode="<policy>"`.)
+//   - A write seat with a deny floor (see readDenyFloor) runs with
+//     --dangerously-bypass-approvals-and-sandbox instead of -s / sandbox_mode;
+//     both `exec` and `exec resume` accept it (verified on 0.177.4).
 //   - stdin MUST be ignored (/dev/null), or codex blocks reading stdin.
 //   - Exit code stays 0 even when a turn fails; failure is signalled in JSONL
 //     via `turn.failed` or a top-level `error` event with no later `turn.completed`.
 //   - `codex debug models` prints JSON `{"models":[{slug, display_name, visibility, ...}]}`.
 
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -31,6 +33,8 @@ import {
   resolveCapTimeoutMs,
   resolveIdleTimeoutMs,
   resolveMaxIdleExtensions,
+  remainingFromDeadline,
+  spawnCli,
   tailLines,
   countChildren,
   killWithEscalation,
@@ -100,20 +104,79 @@ const READ_ONLY_AGENTS = new Set([
 ]);
 const WRITE_AGENTS = new Set(["build", "coder"]);
 
+// Why a write seat leaves the sandbox. Probed under `codex sandbox` with
+// sandbox_mode="workspace-write" on 0.177.4 (2026-12-22): every write to .git
+// fails (git add, commit, stash, branch: "Unable to create .git/index.lock"),
+// DNS and even loopback TCP are refused, ~ outside the workspace is a
+// read-only filesystem, and the nix daemon, docker and the systemd user bus
+// sockets are "Operation not permitted". So a sandboxed coder could not
+// build (gradle, nix) or commit, and in `codex exec` there is nobody to grant
+// an escalation. agy's coder already runs with its sandbox off and
+// permissions.deny as the floor; this mirrors that.
+export const FULL_ACCESS = "danger-full-access";
+
 /**
- * Map an opencode agent seat name to a codex --sandbox policy.
+ * Map an opencode agent seat name to a codex sandbox policy.
  * Read-only seats and unknown/missing agents default to "read-only" (safer
- * than agy's edit-capable default). Only known write seats get
- * "workspace-write".
+ * than agy's edit-capable default). Known write seats get FULL_ACCESS when
+ * `opts.fullAccess` is set (the caller checked the deny floor) and
+ * "workspace-write" otherwise. When `opts.write` (or `opts.isWrite`) is
+ * explicitly false, always return "read-only" regardless of agent.
  * @param {string|undefined} agent
- * @returns {"read-only"|"workspace-write"}
+ * @param {{ write?: boolean, isWrite?: boolean, fullAccess?: boolean }} [opts]
+ * @returns {"read-only"|"workspace-write"|"danger-full-access"}
  */
-export function agentToSandbox(agent) {
+export function agentToSandbox(agent, opts = {}) {
+  if (opts?.write === false || opts?.isWrite === false) return "read-only";
   if (!agent) return "read-only";
   const a = String(agent).trim().toLowerCase();
   if (READ_ONLY_AGENTS.has(a)) return "read-only";
-  if (WRITE_AGENTS.has(a)) return "workspace-write";
+  if (WRITE_AGENTS.has(a)) return opts?.fullAccess ? FULL_ACCESS : "workspace-write";
   return "read-only";
+}
+
+/** True for the seats that may leave the sandbox (before the floor check). */
+export function isWriteSeat(agent, opts = {}) {
+  return agentToSandbox(agent, { ...opts, fullAccess: true }) === FULL_ACCESS;
+}
+
+const FORBIDDEN_RULE = /^\s*prefix_rule\s*\(.*decision\s*=\s*"forbidden"/;
+
+/**
+ * Count `decision="forbidden"` prefix rules in a codex .rules file body.
+ * @param {string} text
+ * @returns {number}
+ */
+export function countForbiddenRules(text) {
+  return String(text ?? "").split("\n").filter((l) => FORBIDDEN_RULE.test(l)).length;
+}
+
+/**
+ * The codex counterpart of agy's permissions.deny: forbidden prefix rules in
+ * $CODEX_HOME/rules/*.rules. They still apply with the sandbox bypassed
+ * (verified on 0.177.4: a forbidden `touch x` came back "policy forbids
+ * commands starting with `touch x`", also inside `bash -lc '...'`), so they
+ * are the floor a full-access coder runs on. nixcfg installs them from the
+ * same list as agy's deny rules. Never throws.
+ * @param {string} [home]
+ * @returns {{ dir: string, forbidden: number }}
+ */
+export function readDenyFloor(home = codexHome()) {
+  const dir = path.join(home, "rules");
+  let forbidden = 0;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".rules")) continue;
+      try {
+        forbidden += countForbiddenRules(fs.readFileSync(path.join(dir, name), "utf8"));
+      } catch {
+        // unreadable file: contributes nothing
+      }
+    }
+  } catch {
+    // no rules dir: no floor
+  }
+  return { dir, forbidden };
 }
 
 /**
@@ -138,6 +201,7 @@ export function buildCodexPrompt(promptText, opts = {}) {
  * @param {string} [opts.effort] - low|medium|high|xhigh|max
  * @param {string} [opts.agent]
  * @param {string} [opts.sandbox] - explicit sandbox override
+ * @param {boolean} [opts.fullAccess] - write seats bypass the sandbox (caller checked the deny floor)
  * @param {string} [opts.sessionId] - thread_id to resume
  * @param {string} [opts.threadId] - alias for sessionId
  * @param {string} [opts.conversationId] - alias for sessionId
@@ -149,14 +213,21 @@ export function buildExecArgs(promptText, opts = {}) {
   const effort = VALID_EFFORTS.has(rawEffort) ? rawEffort : undefined;
   const directory = opts.directory ?? opts.cwd;
   const sessionId = opts.sessionId ?? opts.threadId ?? opts.conversationId;
-  const sandbox = opts.sandbox ?? agentToSandbox(opts.agent);
+  const sandbox = opts.sandbox ?? agentToSandbox(opts.agent, {
+    write: opts.write ?? opts.isWrite,
+    fullAccess: opts.fullAccess,
+  });
+
+  const sandboxArgs = sandbox === FULL_ACCESS
+    ? ["--dangerously-bypass-approvals-and-sandbox"]
+    : null;
 
   if (sessionId) {
     // `resume` rejects -s, and without a sandbox it runs read-only, so a
     // resumed coder answers BLOCKED. The config override carries it instead
     // (verified on 0.172.0: without it the write is refused, with it it lands).
     const args = ["exec", "resume", "--json"];
-    args.push("-c", `sandbox_mode="${sandbox}"`);
+    args.push(...(sandboxArgs ?? ["-c", `sandbox_mode="${sandbox}"`]));
     if (model) args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
     args.push("--skip-git-repo-check");
@@ -166,7 +237,7 @@ export function buildExecArgs(promptText, opts = {}) {
 
   const args = ["exec", "--json"];
   if (directory) args.push("-C", directory);
-  args.push("-s", sandbox);
+  args.push(...(sandboxArgs ?? ["-s", sandbox]));
   if (model) args.push("-m", model);
   if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
   args.push("--skip-git-repo-check");
@@ -521,6 +592,8 @@ export function makeTimeoutError({ type, durationMs, stderr = "", threadId = nul
   let msg;
   if (type === "IDLE_TIMEOUT") {
     msg = `codex run killed after ${formatTimeoutDuration(durationMs)} with no stream activity (CODEX_IDLE_TIMEOUT_MS=${durationMs})`;
+  } else if (type === "JOB_TIMEOUT") {
+    msg = `codex run skipped: whole-job deadline exceeded (${formatTimeoutDuration(durationMs)})`;
   } else {
     msg = `codex run hit the wall-clock cap of ${formatTimeoutDuration(durationMs)} (CODEX_EXEC_TIMEOUT_MS=${durationMs})`;
   }
@@ -532,6 +605,7 @@ export function makeTimeoutError({ type, durationMs, stderr = "", threadId = nul
   }
   const err = new Error(msg);
   err.codexStatus = type;
+  err.backend = "codex";
   if (threadId) {
     err.conversationId = threadId;
     err.threadId = threadId;
@@ -576,20 +650,45 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       const fullPrompt = buildCodexPrompt(promptText, {
         agent: promptOpts.agent,
       });
-      const timeoutMs = execTimeoutMs(promptOpts);
+      const backendCap = execTimeoutMs(promptOpts);
+      const { timeoutMs, expired } = remainingFromDeadline(promptOpts.deadline, backendCap);
+      if (expired) {
+        throw makeTimeoutError({
+          type: "JOB_TIMEOUT",
+          durationMs: backendCap,
+          threadId: sessionId ?? null,
+        });
+      }
       const idleTimeout = idleTimeoutMs(promptOpts);
       const maxExtensions = maxIdleExtensions(promptOpts);
+      const writeFlag = promptOpts.write ?? promptOpts.isWrite;
+      let fullAccess = false;
+      if (!promptOpts.sandbox && isWriteSeat(promptOpts.agent, { write: writeFlag })) {
+        const floor = readDenyFloor();
+        fullAccess = floor.forbidden > 0;
+        if (!fullAccess) {
+          const cb = promptOpts.onProgress ?? promptOpts.log ?? defaultOnProgress;
+          try {
+            cb?.(
+              `codex: no forbidden rules in ${floor.dir}; the coder stays in workspace-write ` +
+                "(no git writes, network, nix or ~/.gradle). Install the deny floor to lift it.",
+            );
+          } catch { /* ignore logging failures */ }
+        }
+      }
       const args = buildExecArgs(fullPrompt, {
         directory,
         model: promptOpts.model,
         effort: promptOpts.effort,
         agent: promptOpts.agent,
+        write: writeFlag,
         sandbox: promptOpts.sandbox,
+        fullAccess,
         sessionId: sessionId ?? undefined,
       });
 
       const bin = codexBinary();
-      const proc = spawn(bin, args, {
+      const proc = spawnCli(bin, args, {
         // stdin MUST be closed/ignored, or codex prints "Reading additional
         // input from stdin..." and waits.
         stdio: ["ignore", "pipe", "pipe"],
@@ -682,6 +781,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
             (stderr.trim() ? `: ${tailLines(stderr, 5).slice(0, 500)}` : ""),
         );
         err.codexStatus = "EXIT_NONZERO";
+        err.backend = "codex";
         if (learnedThreadId) {
           err.conversationId = learnedThreadId;
           err.threadId = learnedThreadId;
@@ -696,6 +796,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         if (stderr.trim()) {
           err.message += ` [stderr: ${tailLines(stderr, 5).slice(0, 500)}]`;
         }
+        err.backend = "codex";
         if (learnedThreadId && !err.conversationId) {
           err.conversationId = learnedThreadId;
           err.threadId = learnedThreadId;
@@ -705,14 +806,19 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
 
       const text = typeof data.response === "string" ? data.response : "";
       const tid = data.thread_id || learnedThreadId;
-      const hasResponse = Boolean(text && text.trim().length > 0);
 
-      if (exitCode !== 0 && !data.turnCompleted && !hasResponse) {
+      if (exitCode !== 0 && !data.turnCompleted) {
+        const partial = text.trim();
         const err = new Error(
           `codex exited ${exitCode} without completing turn` +
-            (stderr.trim() ? `: ${tailLines(stderr, 5).slice(0, 500)}` : ""),
+            (stderr.trim() ? `: ${tailLines(stderr, 5).slice(0, 500)}` : "") +
+            (partial ? ` [partial: ${partial.slice(0, 500)}]` : ""),
         );
         err.codexStatus = "EXIT_NONZERO";
+        err.backend = "codex";
+        if (partial) {
+          err.partialText = text;
+        }
         if (tid) {
           err.conversationId = tid;
           err.threadId = tid;

@@ -5,6 +5,7 @@ import path from "node:path";
 import { ensureDir, appendLine } from "./fs.mjs";
 import { generateJobId, upsertJob, jobLogPath, jobDataPath } from "./state.mjs";
 import { resolveBackendName } from "./backend.mjs";
+import { getProcessStartTime } from "./process.mjs";
 
 const SESSION_ID_ENV = "OPENCODE_COMPANION_SESSION_ID";
 
@@ -53,7 +54,14 @@ export async function runTrackedJob(workspacePath, job, runner) {
   const logFile = job.logFile || jobLogPath(workspacePath, job.id);
 
   // Mark as running
-  upsertJob(workspacePath, { id: job.id, status: "running", pid: process.pid, logFile });
+  const pidStartTime = getProcessStartTime(process.pid);
+  upsertJob(workspacePath, {
+    id: job.id,
+    status: "running",
+    pid: process.pid,
+    ...(pidStartTime ? { pidStartTime } : {}),
+    logFile,
+  });
 
   ensureDir(path.dirname(logFile));
 
@@ -100,7 +108,11 @@ export async function runTrackedJob(workspacePath, job, runner) {
       completedAt: new Date().toISOString(),
       errorMessage: err.message,
     };
-    if (err.conversationId) failedFields.opencodeSessionId = err.conversationId;
+    if (err.conversationId) {
+      failedFields.opencodeSessionId = err.conversationId;
+      const errBackend = err.backend || (err.agyStatus ? "agy" : err.codexStatus ? "codex" : undefined);
+      if (errBackend) failedFields.sessionBackend = errBackend;
+    }
     upsertJob(workspacePath, failedFields);
     report("failed", `Job ${job.id} failed: ${err.message}`);
     throw err;

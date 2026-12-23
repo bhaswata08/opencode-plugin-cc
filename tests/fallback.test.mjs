@@ -1,8 +1,11 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
+import { resolveJobTimeoutMs, remainingFromDeadline } from "../plugins/opencode/scripts/lib/cli-process.mjs";
 import {
   FALLBACKS,
   SEAT_DEFAULTS,
@@ -1013,4 +1016,221 @@ test("isRequestRejected only matches request-level 4xx, not the 5-minute cap or 
   assert.equal(isRequestRejected(new Error("OpenCode prompt failed 429: slow down")), false);
   assert.equal(isRequestRejected(new Error("fetch failed")), false);
   assert.equal(isRequestRejected(null), false);
+});
+
+test("agy and codex not-ready / auth errors count as transport failures and trigger fallback", async () => {
+  const authErrors = [
+    new Error("agy backend not ready: agy is not logged in: no auth token file"),
+    new Error("codex backend not ready: codex is not logged in: no auth.json"),
+    new Error('codex binary not usable ("codex --version" failed). Install codex.'),
+    new Error('agy binary not usable ("agy --version" failed).'),
+  ];
+  for (const err of authErrors) {
+    assert.equal(isTransportFailure(err), true, `expected transport failure: ${err.message}`);
+  }
+
+  let calls = 0;
+  const out = await runWithFallback({
+    agent: "coder",
+    backend: "agy",
+    connect: async (b) => {
+      if (b === "agy") throw new Error("agy backend not ready: agy is not logged in");
+      return { backend: b };
+    },
+    attempt: async (sel) => {
+      calls++;
+      return { text: "ok", value: sel.backend };
+    },
+  });
+  assert.equal(out.usedFallback, true);
+  assert.equal(out.value, "codex");
+  assert.equal(calls, 1);
+});
+
+test("isTransportFailure classifies on terminal error only, ignoring stderr/partial noise", () => {
+  const idleWithStderr = Object.assign(
+    new Error("agy run killed after 10m with no stream activity (AGY_IDLE_TIMEOUT_MS=600000) [stderr: ECONNRESET]"),
+    { agyStatus: "IDLE_TIMEOUT" },
+  );
+  assert.equal(isTransportFailure(idleWithStderr), false);
+
+  const idlePlain = new Error("agy run killed after 10m with no stream activity [stderr: socket hang up]");
+  assert.equal(isTransportFailure(idlePlain), false);
+
+  const testFailWithStderr = new Error("agy run ERROR: 2 tests failed [stderr: earlier ECONNRESET]");
+  assert.equal(isTransportFailure(testFailWithStderr), false);
+
+  const codexPartialWithStderr = new Error("codex exited 1 without completing turn [partial: ECONNRESET]");
+  assert.equal(isTransportFailure(codexPartialWithStderr), false);
+});
+
+test("runWithFallback refuses fallback when beforeFallback reports a modified working tree", async () => {
+  let calls = 0;
+  await assert.rejects(
+    runWithFallback({
+      agent: "coder",
+      backend: "agy",
+      beforeFallback: async () => "working tree already modified by primary attempt (src/a.js)",
+      attempt: async () => {
+        calls++;
+        throw new Error("connect ECONNREFUSED 127.0.0.1:4096");
+      },
+    }),
+    /working tree already modified.*src\/a\.js.*refusing to run fallback/i,
+  );
+  assert.equal(calls, 1, "fallback must not run on dirty tree");
+});
+
+test("handler-level: --write job does not fall back if working tree changed since dispatch", () => {
+  const testsDir = path.dirname(fileURLToPath(import.meta.url));
+  const companionScript = path.join(testsDir, "..", "plugins", "opencode", "scripts", "opencode-companion.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fb-dirty-"));
+  try {
+    const workDir = path.join(tmp, "repo");
+    const dataDir = path.join(tmp, "opencode-companion-data");
+    const homeDir = path.join(tmp, "home");
+    const binDir = path.join(tmp, "bin");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(homeDir, ".gemini", "antigravity-cli"), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "tok");
+    fs.writeFileSync(
+      path.join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+      JSON.stringify({ permissions: { allow: ["command(ls)"], deny: ["command(sudo)"] } }),
+    );
+    fs.writeFileSync(path.join(homeDir, ".codex", "auth.json"), '{"tokens":{}}');
+
+    execFileSync("git", ["init"], { cwd: workDir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: workDir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: workDir });
+    fs.writeFileSync(path.join(workDir, "a.txt"), "one\n");
+    execFileSync("git", ["add", "."], { cwd: workDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: workDir });
+
+    const codexLog = path.join(tmp, "codex-calls.log");
+    const fakeAgy = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9"; exit 0; fi
+echo "edited" > "${workDir}/a.txt"
+echo '{"event":"result","result":{"conversation_id":"c-dirty","status":"ERROR","response":"","error":"Individual quota reached"}}'
+`;
+    const fakeCodex = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "codex-cli 0.172.0"; exit 0; fi
+echo "called" >> "${codexLog}"
+echo '{"type":"thread.started","thread_id":"t-1"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"CODEX-SHOULD-NOT-RUN"}}'
+echo '{"type":"turn.completed"}'
+`;
+    fs.writeFileSync(path.join(binDir, "agy"), fakeAgy, { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, "codex"), fakeCodex, { mode: 0o755 });
+
+    // Test default --write (with baselineTree snapshot)
+    const res = spawnSync(
+      process.execPath,
+      [companionScript, "task", "--write", "--agent", "coder", "edit a.txt"],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          CODEX_HOME: path.join(homeDir, ".codex"),
+          AGY_BINARY: path.join(binDir, "agy"),
+          CODEX_BINARY: path.join(binDir, "codex"),
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+          OPENCODE_BACKEND: undefined,
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /working tree already modified.*a\.txt/i);
+    assert.equal(fs.existsSync(codexLog), false, "codex fallback must not be invoked when working tree changed");
+
+    // Also test --write --review-rounds 0 (uses git status baseline instead of snapshotWorktree)
+    execFileSync("git", ["checkout", "--", "a.txt"], { cwd: workDir });
+    const resNoLoop = spawnSync(
+      process.execPath,
+      [companionScript, "task", "--write", "--review-rounds", "0", "--agent", "coder", "edit a.txt"],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          CODEX_HOME: path.join(homeDir, ".codex"),
+          AGY_BINARY: path.join(binDir, "agy"),
+          CODEX_BINARY: path.join(binDir, "codex"),
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+          OPENCODE_BACKEND: undefined,
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(resNoLoop.status, 0);
+    assert.match(resNoLoop.stderr, /working tree already modified/i);
+    assert.equal(fs.existsSync(codexLog), false, "codex fallback must not be invoked with --review-rounds 0 either");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("whole-job deadline spans fallback rather than resetting a fresh timer per prompt", async () => {
+  const prevJob = process.env.OPENCODE_JOB_TIMEOUT_MS;
+  const prevAgy = process.env.AGY_PRINT_TIMEOUT_MS;
+  const prevCodex = process.env.CODEX_EXEC_TIMEOUT_MS;
+  try {
+    delete process.env.OPENCODE_JOB_TIMEOUT_MS;
+    process.env.AGY_PRINT_TIMEOUT_MS = "500";
+    process.env.CODEX_EXEC_TIMEOUT_MS = "900";
+    assert.equal(resolveJobTimeoutMs(), 900);
+
+    process.env.OPENCODE_JOB_TIMEOUT_MS = "1200";
+    assert.equal(resolveJobTimeoutMs(), 1200);
+
+    const past = remainingFromDeadline(Date.now() - 10, 5000);
+    assert.equal(past.expired, true);
+
+    const bounded = remainingFromDeadline(Date.now() + 300, 5000);
+    assert.equal(bounded.expired, false);
+    assert.ok(bounded.timeoutMs <= 300 && bounded.timeoutMs > 0);
+  } finally {
+    if (prevJob === undefined) delete process.env.OPENCODE_JOB_TIMEOUT_MS;
+    else process.env.OPENCODE_JOB_TIMEOUT_MS = prevJob;
+    if (prevAgy === undefined) delete process.env.AGY_PRINT_TIMEOUT_MS;
+    else process.env.AGY_PRINT_TIMEOUT_MS = prevAgy;
+    if (prevCodex === undefined) delete process.env.CODEX_EXEC_TIMEOUT_MS;
+    else process.env.CODEX_EXEC_TIMEOUT_MS = prevCodex;
+  }
+
+  let attempts = 0;
+  await assert.rejects(
+    runWithFallback({
+      agent: "coder",
+      backend: "agy",
+      deadline: Date.now() + 80,
+      attempt: async () => {
+        attempts++;
+        await new Promise((r) => setTimeout(r, 110));
+        throw new Error("socket hang up");
+      },
+    }),
+    /whole-job deadline exceeded/i,
+  );
+  assert.equal(attempts, 1, "expired whole-job deadline must prevent fallback from starting");
+
+  const { createClient: createAgyClient } = await import("../plugins/opencode/scripts/lib/agy-runner.mjs");
+  const { createClient: createCodexClient } = await import("../plugins/opencode/scripts/lib/codex-runner.mjs");
+  const agyClient = createAgyClient({ directory: os.tmpdir() });
+  const codexClient = createCodexClient({ directory: os.tmpdir() });
+  await assert.rejects(
+    () => agyClient.sendPrompt(null, "hi", { deadline: Date.now() - 1 }),
+    /whole-job deadline exceeded/i,
+  );
+  await assert.rejects(
+    () => codexClient.sendPrompt(null, "hi", { deadline: Date.now() - 1 }),
+    /whole-job deadline exceeded/i,
+  );
 });

@@ -65,7 +65,7 @@
 // denied by the allow-list, failing the run. The workspace policy text below
 // states the absolute root directly instead and never uses that phrasing.
 
-import { spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -76,6 +76,8 @@ import {
   resolveCapTimeoutMs,
   resolveIdleTimeoutMs,
   resolveMaxIdleExtensions,
+  remainingFromDeadline,
+  spawnCli,
   tailLines,
   countChildren,
   killWithEscalation,
@@ -332,11 +334,14 @@ const READ_ONLY_AGENTS = new Set(["plan", "reviewer", "adversary", "reviewer-fal
 /**
  * Map an opencode agent name to an agy --mode. agy has two modes that matter:
  * plan (read-only) and accept-edits. Unknown agents omit the flag and take
- * agy's default.
+ * agy's default. When `opts.write` (or `opts.isWrite`) is explicitly false,
+ * always return "plan" regardless of agent so a read-only dispatch cannot edit.
  * @param {string|undefined} agent
+ * @param {{ write?: boolean, isWrite?: boolean }} [opts]
  * @returns {string|undefined}
  */
-export function agentToMode(agent) {
+export function agentToMode(agent, opts = {}) {
+  if (opts?.write === false || opts?.isWrite === false) return "plan";
   if (!agent) return undefined;
   const a = String(agent).toLowerCase();
   if (READ_ONLY_AGENTS.has(a)) return "plan";
@@ -375,7 +380,7 @@ export function buildPrintArgs(promptText, opts = {}) {
   if (model) args.push("--model", model);
   const effort = opts.effort ?? defaultEffort();
   if (effort) args.push("--effort", effort);
-  const mode = opts.mode ?? agentToMode(opts.agent);
+  const mode = opts.mode ?? agentToMode(opts.agent, { write: opts.write ?? opts.isWrite });
   if (mode) args.push("--mode", mode);
   const outputFormat = opts.outputFormat ?? "stream-json";
   args.push("--output-format", outputFormat);
@@ -534,21 +539,130 @@ export function denyListPreflight(settings) {
   return null;
 }
 
+function resolveBinaryOnPath(bin, env = process.env) {
+  if (!bin) return null;
+  if (bin.includes("/") || bin.includes("\\")) {
+    const resolved = path.resolve(bin);
+    try {
+      return fs.statSync(resolved).isFile() ? resolved : null;
+    } catch {
+      return null;
+    }
+  }
+  const pathEnv = env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, bin);
+    try {
+      const st = fs.statSync(candidate);
+      if (st.isFile()) return candidate;
+    } catch {
+      // keep searching
+    }
+  }
+  return null;
+}
+
+function elfInterpFromHeader(buf) {
+  // ELF magic: 0x7f 'E' 'L' 'F', little-endian (buf[5] === 1)
+  if (buf.length < 64 || buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
+    return null;
+  }
+  if (buf[5] !== 1) return null;
+  const eiClass = buf[4];
+  let phoff, phentsize, phnum;
+  if (eiClass === 2) {
+    // ELF64
+    phoff = Number(buf.readBigUInt64LE(32));
+    phentsize = buf.readUInt16LE(54);
+    phnum = buf.readUInt16LE(56);
+  } else if (eiClass === 1) {
+    // ELF32
+    phoff = buf.readUInt32LE(28);
+    phentsize = buf.readUInt16LE(42);
+    phnum = buf.readUInt16LE(44);
+  } else {
+    return null;
+  }
+  if (!phoff || !phentsize || !phnum) return null;
+  for (let i = 0; i < phnum; i++) {
+    const off = phoff + i * phentsize;
+    if (off + phentsize > buf.length) break;
+    const pType = buf.readUInt32LE(off);
+    if (pType !== 3) continue; // PT_INTERP
+    const pOffset = eiClass === 2 ? Number(buf.readBigUInt64LE(off + 8)) : buf.readUInt32LE(off + 4);
+    const pFilesz = eiClass === 2 ? Number(buf.readBigUInt64LE(off + 32)) : buf.readUInt32LE(off + 16);
+    if (pOffset + pFilesz <= buf.length && pFilesz > 0) {
+      return buf.subarray(pOffset, pOffset + pFilesz).toString("utf8").replace(/\0+$/, "");
+    }
+  }
+  return null;
+}
+
+/**
+ * Return true only when `bin` itself lives in `/nix/store` (via realpath) or
+ * references `/nix/store` (shebang wrapper, ELF PT_INTERP, or dynamic linker).
+ * @param {string} bin
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function binaryUsesNixStore(bin, env = process.env) {
+  const resolved = resolveBinaryOnPath(bin, env);
+  if (!resolved) return false;
+  let realPath = resolved;
+  try {
+    realPath = fs.realpathSync(resolved);
+  } catch {
+    // use resolved path as fallback
+  }
+  if (realPath.startsWith("/nix/store/")) return true;
+
+  let buf;
+  try {
+    const fd = fs.openSync(realPath, "r");
+    try {
+      const tmp = Buffer.allocUnsafe(65536);
+      const n = fs.readSync(fd, tmp, 0, tmp.length, 0);
+      buf = tmp.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+
+  if (buf.length >= 2 && buf[0] === 0x23 && buf[1] === 0x21) {
+    // Script wrapper (#!)
+    return buf.toString("utf8").includes("/nix/store/");
+  }
+
+  if (buf.length >= 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+    const interp = elfInterpFromHeader(buf);
+    if (interp && interp.startsWith("/nix/store/")) return true;
+    if (fs.existsSync("/nix/store")) {
+      const r = spawnSync("ldd", [realPath], { encoding: "utf8", timeout: 2000 });
+      if (r.stdout && r.stdout.includes("/nix/store/")) return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Decide whether to pass --sandbox.
  *
  * agy's sandbox builds a new root from FHS paths (/bin, /usr, /lib64, /etc)
- * and re-execs agy inside it. On NixOS agy's ELF interpreter lives in
- * /nix/store, which is not mounted, so the re-exec dies with
- * `sbox: exec /proc/self/exe: ENOENT` and agy reports "connecting to sandbox
- * server: connection reset by peer". A `read_file(/nix/store)` allow rule
- * becomes a read-only bind mount and fixes it, so on a Nix machine the
- * sandbox is used only when that rule is present.
+ * and re-execs agy inside it. When the agy binary itself lives in or links
+ * against /nix/store, /nix/store is not mounted in the sandbox, so the re-exec
+ * dies with `sbox: exec /proc/self/exe: ENOENT` and agy reports "connecting to
+ * sandbox server: connection reset by peer". A `read_file(/nix/store)` allow
+ * rule becomes a read-only bind mount and fixes it, so when the agy binary
+ * uses /nix/store, the sandbox is used only when that rule is present.
  *
  * AGY_SANDBOX=0 turns it off; AGY_SANDBOX=1 forces it on.
  *
  * @param {{ allow: string[] }} settings
- * @param {{ env?: NodeJS.ProcessEnv, nixStore?: boolean }} [ctx]
+ * @param {{ env?: NodeJS.ProcessEnv, nixStore?: boolean, binaryUsesNixStore?: boolean, binary?: string }} [ctx]
  * @returns {{ sandbox: boolean, reason: string }}
  */
 export function sandboxDecision(settings, ctx = {}) {
@@ -560,11 +674,14 @@ export function sandboxDecision(settings, ctx = {}) {
   if (["1", "true", "on", "yes"].includes(flag)) {
     return { sandbox: true, reason: "forced by AGY_SANDBOX" };
   }
-  const nixStore = ctx.nixStore ?? fs.existsSync("/nix/store");
-  if (nixStore && !settings.allow.some((r) => /^read_file\(\/nix\/store\/?\)$/.test(r))) {
+  const needsNixStore =
+    ctx.binaryUsesNixStore ??
+    ctx.nixStore ??
+    binaryUsesNixStore(ctx.binary ?? agyBinary(), env);
+  if (needsNixStore && !settings.allow.some((r) => /^read_file\(\/nix\/store\/?\)$/.test(r))) {
     return {
       sandbox: false,
-      reason: "Nix store present but permissions.allow lacks read_file(/nix/store); the sandbox cannot start",
+      reason: "agy binary uses /nix/store but permissions.allow lacks read_file(/nix/store); the sandbox cannot start",
     };
   }
   return { sandbox: true, reason: "enabled" };
@@ -732,6 +849,7 @@ function toFailure(data, stderrText, learnedCid) {
   );
   err.conversationId = cid;
   err.agyStatus = status;
+  err.backend = "agy";
   err.deniedLikely = status === "CANCELED" && emptyResponse;
   return err;
 }
@@ -740,6 +858,8 @@ export function makeTimeoutError({ type, durationMs, stderr = "", conversationId
   let msg;
   if (type === "IDLE_TIMEOUT") {
     msg = `agy run killed after ${formatTimeoutDuration(durationMs)} with no stream activity (AGY_IDLE_TIMEOUT_MS=${durationMs})`;
+  } else if (type === "JOB_TIMEOUT") {
+    msg = `agy run skipped: whole-job deadline exceeded (${formatTimeoutDuration(durationMs)})`;
   } else {
     msg = `agy run hit the wall-clock cap of ${formatTimeoutDuration(durationMs)} (AGY_PRINT_TIMEOUT_MS=${durationMs})`;
   }
@@ -751,6 +871,7 @@ export function makeTimeoutError({ type, durationMs, stderr = "", conversationId
   }
   const err = new Error(msg);
   err.agyStatus = type;
+  err.backend = "agy";
   if (conversationId) {
     err.conversationId = conversationId;
   }
@@ -810,7 +931,15 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         agent: promptOpts.agent,
         directory,
       });
-      const timeoutMs = Number(promptOpts.timeoutMs) || printTimeoutMs();
+      const backendCap = printTimeoutMs(promptOpts);
+      const { timeoutMs, expired } = remainingFromDeadline(promptOpts.deadline, backendCap);
+      if (expired) {
+        throw makeTimeoutError({
+          type: "JOB_TIMEOUT",
+          durationMs: backendCap,
+          conversationId: sessionId ?? null,
+        });
+      }
       const idleTimeout = idleTimeoutMs(promptOpts);
       const maxExtensions = maxIdleExtensions(promptOpts);
       const args = buildPrintArgs(fullPrompt, {
@@ -818,6 +947,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         effort: promptOpts.effort,
         agent: promptOpts.agent,
         mode: promptOpts.mode,
+        write: promptOpts.write ?? promptOpts.isWrite,
         conversationId: sessionId ?? undefined,
         jsonSchema: promptOpts.jsonSchema,
         outputFormat: promptOpts.outputFormat,
@@ -827,7 +957,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
 
       const startedAt = Date.now();
       const bin = agyBinary();
-      const proc = spawn(bin, args, {
+      const proc = spawnCli(bin, args, {
         // stdin from /dev/null: older agy builds blocked on piped stdin.
         stdio: ["ignore", "pipe", "pipe"],
         cwd: directory,
@@ -839,11 +969,14 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       let stderr = "";
       let stdoutBuffer = "";
       let learnedConversationId = sessionId ?? null;
+      let sandboxOutcome = null;
       const seenSteps = new Set();
       const progressCb = promptOpts.onProgress ?? promptOpts.log ?? defaultOnProgress;
       if (progressCb) {
         try {
-          progressCb(`agy terminal sandbox: ${sandbox.sandbox ? "on" : "off"} (${sandbox.reason})`);
+          progressCb(
+            `agy terminal sandbox: ${sandbox.sandbox ? "requested" : "off"} (${sandbox.reason})`,
+          );
         } catch { /* ignore logging failures */ }
       }
 
@@ -879,6 +1012,8 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
             } else if (evt?.result?.conversation_id && !learnedConversationId) {
               learnedConversationId = evt.result.conversation_id;
             }
+            if (typeof evt?.init?.sandbox === "boolean") sandboxOutcome = evt.init.sandbox;
+            else if (typeof evt?.sandbox === "boolean") sandboxOutcome = evt.sandbox;
             if (progressCb) {
               const msg = formatProgressEvent(evt, seenSteps);
               if (msg) {
@@ -916,6 +1051,8 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
           } else if (evt?.result?.conversation_id && !learnedConversationId) {
             learnedConversationId = evt.result.conversation_id;
           }
+          if (typeof evt?.init?.sandbox === "boolean") sandboxOutcome = evt.init.sandbox;
+          else if (typeof evt?.sandbox === "boolean") sandboxOutcome = evt.sandbox;
           if (progressCb) {
             const msg = formatProgressEvent(evt, seenSteps);
             if (msg) {
@@ -933,7 +1070,25 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         if (parsedData?.conversation_id && !learnedConversationId) {
           learnedConversationId = parsedData.conversation_id;
         }
+        if (typeof parsedData?.sandbox === "boolean") sandboxOutcome = parsedData.sandbox;
       } catch {}
+
+      if (sandbox.sandbox && progressCb) {
+        const sandboxDenied =
+          sandboxOutcome === false ||
+          /connecting to sandbox server|sbox:\s*exec|sandbox.*(?:fail|error|disabled|unavailable|bypass|unsandboxed)/i.test(stderr) ||
+          (parsedData && typeof parsedData.error === "string" && /sandbox/i.test(parsedData.error));
+        const sandboxConfirmed =
+          !sandboxDenied &&
+          (sandboxOutcome === true || /\bsandbox\s+(?:enabled|started|active)\b/i.test(stderr));
+        try {
+          if (sandboxDenied) {
+            progressCb("agy terminal sandbox: denied (agy failed to start sandbox)");
+          } else if (sandboxConfirmed) {
+            progressCb("agy terminal sandbox: on (confirmed by agy)");
+          }
+        } catch { /* ignore logging failures */ }
+      }
 
       // agy's own --print-timeout firing produces "error: interrupted"
       const elapsed = Date.now() - startedAt;
@@ -966,6 +1121,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
             (stderr.trim() ? `: ${tailLines(stderr, 5).slice(0, 500)}` : ""),
         );
         err.agyStatus = "EXIT_NONZERO";
+        err.backend = "agy";
         if (learnedConversationId) err.conversationId = learnedConversationId;
         throw err;
       }
@@ -975,6 +1131,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         data = parsedData || parsePrintResult(stdout);
       } catch (err) {
         err.message += stderr.trim() ? ` [stderr: ${tailLines(stderr, 5).slice(0, 500)}]` : "";
+        err.backend = "agy";
         if (learnedConversationId && !err.conversationId) {
           err.conversationId = learnedConversationId;
         }

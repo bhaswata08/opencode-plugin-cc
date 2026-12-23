@@ -6,7 +6,7 @@
 
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +23,7 @@ import {
   workspacePolicy,
   denyListPreflight,
   sandboxDecision,
+  binaryUsesNixStore,
   AGY_TOOL_POLICY,
   AGY_SCOPED_ALLOWLIST,
   AGY_ALLOWLIST_DOC,
@@ -37,6 +38,7 @@ import {
   DEFAULT_GEMINIIGNORE,
   ensureWorkspaceGeminiignore,
   waitForProcess,
+  killWithEscalation,
   EXIT_DRAIN_GRACE_MS,
   runBinary,
   __test,
@@ -49,7 +51,7 @@ import {
   connect as backendConnect,
 } from "../plugins/opencode/scripts/lib/backend.mjs";
 import { createClient as opencodeCreateClient } from "../plugins/opencode/scripts/lib/opencode-server.mjs";
-import { autoHealAgyJob } from "../plugins/opencode/scripts/lib/auto-heal.mjs";
+import { autoHealJob } from "../plugins/opencode/scripts/lib/auto-heal.mjs";
 import { loadState, upsertJob } from "../plugins/opencode/scripts/lib/state.mjs";
 import { createTmpDir, cleanupTmpDir, setupTestEnv } from "./helpers.mjs";
 
@@ -96,6 +98,14 @@ describe("agy agentToMode", () => {
   it("omits the flag for missing or unknown agents", () => {
     assert.equal(agentToMode(undefined), undefined);
     assert.equal(agentToMode("rescue"), undefined);
+  });
+
+  it("forces plan mode when write is false regardless of agent", () => {
+    assert.equal(agentToMode("coder", { write: false }), "plan");
+    assert.equal(agentToMode("build", { write: false }), "plan");
+    assert.equal(agentToMode(undefined, { write: false }), "plan");
+    assert.equal(agentToMode("coder", { write: true }), "accept-edits");
+    assert.equal(agentToMode("build", { write: true }), "accept-edits");
   });
 });
 
@@ -464,7 +474,7 @@ describe("effectiveSessionId", () => {
   });
 });
 
-describe("autoHealAgyJob", () => {
+describe("autoHealJob (CLI backends without opencodeSessionId)", () => {
   let tmpDir;
   const workspace = "/test/agy-heal";
 
@@ -477,32 +487,51 @@ describe("autoHealAgyJob", () => {
     cleanupTmpDir(tmpDir);
   });
 
-  it("skips when the worker is still alive", async () => {
-    const job = { id: "alive-1", backend: "agy", status: "running", pid: process.pid };
-    const r = await autoHealAgyJob(workspace, job);
+  it("skips when the worker is still alive even with null opencodeSessionId", async () => {
+    const job = { id: "alive-1", backend: "agy", opencodeSessionId: null, status: "running", pid: process.pid };
+    const r = await autoHealJob(workspace, job);
     assert.equal(r.action, "skip");
   });
 
-  it("fails a dead worker with a stale timestamp", async () => {
+  it("fails a dead worker with a stale timestamp and null opencodeSessionId", async () => {
     const job = {
       id: "dead-1",
       backend: "agy",
+      opencodeSessionId: null,
       status: "running",
       pid: 2_000_000_001,
       updatedAt: new Date(Date.now() - 600_000).toISOString(),
     };
     upsertJob(workspace, { ...job });
-    const r = await autoHealAgyJob(workspace, job);
+    const r = await autoHealJob(workspace, job);
     assert.equal(r.action, "healed-failed");
     assert.match(r.details.errorMessage, /agy backend/);
     assert.doesNotMatch(r.details.errorMessage, /answer was saved/);
     assert.equal(loadState(workspace).jobs[0].status, "failed");
   });
 
+  it("respects fresh log activity before failing a dead CLI worker", async () => {
+    const logFile = path.join(tmpDir, "fresh.log");
+    fs.writeFileSync(logFile, "recent output\n", "utf8");
+    const job = {
+      id: "fresh-log-1",
+      backend: "codex",
+      opencodeSessionId: null,
+      status: "running",
+      pid: 2_000_000_001,
+      logFile,
+      updatedAt: new Date(Date.now() - 600_000).toISOString(),
+    };
+    const r = await autoHealJob(workspace, job);
+    assert.equal(r.action, "skip");
+    assert.match(r.reason, /idle/);
+  });
+
   it("says the answer was kept when the worker died in the review loop", async () => {
     const job = {
       id: "dead-loop",
       backend: "agy",
+      opencodeSessionId: null,
       status: "running",
       phase: "reviewing",
       agentOutput: "version is 2.4.1",
@@ -510,7 +539,7 @@ describe("autoHealAgyJob", () => {
       updatedAt: new Date(Date.now() - 600_000).toISOString(),
     };
     upsertJob(workspace, { ...job });
-    const r = await autoHealAgyJob(workspace, job);
+    const r = await autoHealJob(workspace, job);
     assert.equal(r.action, "healed-failed");
     assert.match(r.details.errorMessage, /during the review loop.*answer was saved/);
     assert.equal(loadState(workspace).jobs[0].agentOutput, "version is 2.4.1");
@@ -520,11 +549,12 @@ describe("autoHealAgyJob", () => {
     const job = {
       id: "dead-2",
       backend: "agy",
+      opencodeSessionId: null,
       status: "running",
       pid: 2_000_000_001,
       updatedAt: new Date(Date.now() - 600_000).toISOString(),
     };
-    const r = await autoHealAgyJob(workspace, job, { dryRun: true });
+    const r = await autoHealJob(workspace, job, { dryRun: true });
     assert.equal(r.action, "would-fail");
     assert.equal(loadState(workspace).jobs.length, 0);
   });
@@ -1267,11 +1297,9 @@ describe("handler-level: agy task persists the learned session id", () => {
 });
 
 describe("agy process wait and grandchild pipe inheritance", () => {
-  it("the reproduction above, now passing", async () => {
-    // Spawn a plain node child with piped stdio that itself spawns a detached
-    // grandchild inheriting those pipes, then have the child exit while the
-    // grandchild lives a few seconds.
-    const child = spawn(
+  it("the reproduction above, now passing — companion process exits naturally without killing grandchild", async () => {
+    // 1. Verify naive close-only wait hangs when grandchild holds pipes open.
+    const naiveChild = spawn(
       process.execPath,
       [
         "-e",
@@ -1281,72 +1309,90 @@ describe("agy process wait and grandchild pipe inheritance", () => {
            stdio: ["ignore", 1, 2]
          });
          gc.unref();
-         console.log(JSON.stringify({ gcPid: gc.pid, msg: "child finished" }));
+         console.log(JSON.stringify({ gcPid: gc.pid }));
          process.exit(0);`,
       ],
-      {
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 10_000,
-      },
+      { stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 },
     );
-
-    let gcPid = null;
-    let stdoutText = "";
-    child.stdout.on("data", (chunk) => {
-      const s = chunk.toString();
-      stdoutText += s;
+    let naiveGcPid = null;
+    naiveChild.stdout.on("data", (chunk) => {
       try {
-        const obj = JSON.parse(s.trim());
-        if (obj.gcPid) gcPid = obj.gcPid;
+        const obj = JSON.parse(chunk.toString().trim());
+        if (obj.gcPid) naiveGcPid = obj.gcPid;
       } catch {}
     });
-
-    let childExited = false;
-    let childClosed = false;
-    child.on("exit", () => { childExited = true; });
-    child.on("close", () => { childClosed = true; });
-
-    let closeOnlySettled = false;
     const closeOnlyWait = new Promise((resolve) => {
-      child.on("close", (code) => {
-        closeOnlySettled = true;
-        resolve(code ?? 1);
-      });
+      naiveChild.on("close", (code) => resolve({ settled: true, code }));
     });
-
-    const runnerWait = waitForProcess(child, { timeoutMs: 10_000, graceMs: 500 });
-
     try {
-      // Wait for child process to exit (fires within ~50ms).
       await new Promise((resolve) => {
-        if (child.exitCode !== null) resolve();
-        else child.on("exit", resolve);
+        if (naiveChild.exitCode !== null) resolve();
+        else naiveChild.on("exit", resolve);
       });
-
-      assert.equal(childExited, true, "child process must have exited");
-      assert.equal(childClosed, false, "child stdio pipes must still be held open by grandchild");
-
-      // Check whether close-only wait settled at 1200ms
       const closeResult = await Promise.race([
-        closeOnlyWait.then((code) => ({ settled: true, code })),
-        new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 1200)),
+        closeOnlyWait,
+        new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 400)),
       ]);
       assert.equal(closeResult.settled, false, "close-only wait must NOT settle when child exits because pipes remain open");
-      assert.equal(closeOnlySettled, false, "close-only wait is still pending");
-
-      // Under an exit-based wait with grace period, runnerWait settles shortly after child exit.
-      const runnerResult = await Promise.race([
-        runnerWait.then((code) => ({ settled: true, code })),
-        new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 1200)),
-      ]);
-
-      assert.equal(
-        runnerResult.settled,
-        true,
-        "exit-based wait must settle when child exits without waiting for grandchild to close pipes",
-      );
-      assert.equal(runnerResult.code, 0, "must resolve with child exit code 0");
     } finally {
+      naiveChild.stdout?.destroy();
+      naiveChild.stderr?.destroy();
+      if (naiveGcPid) {
+        try { process.kill(naiveGcPid, "SIGKILL"); } catch {}
+      }
+    }
+
+    // 2. Now run waitForProcess inside a real Node subprocess that does NOT
+    // call process.exit(): destroying stdio streams after graceMs lets the
+    // Node process exit naturally while the detached grandchild is still alive.
+    const cliProcessUrl = new URL("../plugins/opencode/scripts/lib/cli-process.mjs", import.meta.url).href;
+    const companionScript = `
+      import { spawn } from "node:child_process";
+      import { waitForProcess } from ${JSON.stringify(cliProcessUrl)};
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          \`import { spawn } from "node:child_process";
+           const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+             detached: true,
+             stdio: ["ignore", 1, 2]
+           });
+           gc.unref();
+           console.log(JSON.stringify({ gcPid: gc.pid, msg: "child finished" }));
+           process.exit(0);\`,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      child.stdout.on("data", (d) => process.stdout.write(d));
+      const code = await waitForProcess(child, { timeoutMs: 10_000, graceMs: 200 });
+      if (code !== 0) process.exitCode = code;
+      // Deliberately no process.exit() here: event loop must drain on its own!
+    `;
+    const companion = spawn(process.execPath, ["--input-type=module", "-e", companionScript], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let gcPid = null;
+    companion.stdout.on("data", (chunk) => {
+      for (const line of chunk.toString().split("\n")) {
+        try {
+          const obj = JSON.parse(line.trim());
+          if (obj.gcPid) gcPid = obj.gcPid;
+        } catch {}
+      }
+    });
+    try {
+      const exited = await Promise.race([
+        new Promise((resolve) => companion.on("close", (code) => resolve({ exited: true, code }))),
+        new Promise((resolve) => setTimeout(() => resolve({ exited: false }), 3000)),
+      ]);
+      assert.equal(exited.exited, true, "companion process using waitForProcess must exit naturally without killing grandchild");
+      assert.equal(exited.code, 0);
+      assert.ok(gcPid, "expected gcPid from child output");
+      // Grandchild is still alive at the moment companion exited.
+      assert.doesNotThrow(() => process.kill(gcPid, 0), "test must not have killed grandchild before companion exited");
+    } finally {
+      try { companion.kill("SIGKILL"); } catch {}
       if (gcPid) {
         try { process.kill(gcPid, "SIGKILL"); } catch {}
       }
@@ -1629,5 +1675,364 @@ describe("agy sandboxDecision", () => {
   it("honours AGY_SANDBOX=0 and AGY_SANDBOX=1", () => {
     assert.equal(sandboxDecision(nixRule, { env: { AGY_SANDBOX: "0" }, nixStore: true }).sandbox, false);
     assert.equal(sandboxDecision(noRule, { env: { AGY_SANDBOX: "1" }, nixStore: true }).sandbox, true);
+  });
+
+  it("enables the sandbox for a non-Nix binary even when /nix/store exists, and checks binaryUsesNixStore", () => {
+    const tmp = createTmpDir("agy-sbox-bin");
+    try {
+      const fhsBin = path.join(tmp, "agy-fhs");
+      fs.writeFileSync(fhsBin, "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+      assert.equal(binaryUsesNixStore(fhsBin, { PATH: tmp }), false);
+      assert.equal(sandboxDecision(noRule, { env: { PATH: tmp }, binary: fhsBin }).sandbox, true);
+
+      const nixWrapped = path.join(tmp, "agy-nix");
+      fs.writeFileSync(nixWrapped, "#!/nix/store/00000000000000000000000000000000-bash/bin/bash\nexit 0\n", { mode: 0o755 });
+      assert.equal(binaryUsesNixStore(nixWrapped, { PATH: tmp }), true);
+      assert.equal(sandboxDecision(noRule, { env: { PATH: tmp }, binary: nixWrapped }).sandbox, false);
+      assert.equal(sandboxDecision(nixRule, { env: { PATH: tmp }, binary: nixWrapped }).sandbox, true);
+    } finally {
+      cleanupTmpDir(tmp);
+    }
+  });
+});
+
+describe("agy terminal sandbox progress logging", () => {
+  let tmpDir;
+  let fakeHome;
+  let fakeBin;
+
+  beforeEach(() => {
+    tmpDir = createTmpDir("agy-sbox-log");
+    setupTestEnv(tmpDir);
+    fakeHome = path.join(tmpDir, "home");
+    fakeBin = path.join(tmpDir, "bin");
+    fs.mkdirSync(path.join(fakeHome, ".gemini", "antigravity-cli"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      "fake-token",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, ".gemini", "antigravity-cli", "settings.json"),
+      JSON.stringify({ permissions: { allow: ["command(ls)"], deny: ["command(sudo)"] } }),
+      "utf8",
+    );
+    fs.mkdirSync(fakeBin, { recursive: true });
+  });
+
+  afterEach(() => {
+    cleanupTmpDir(tmpDir);
+  });
+
+  it("logs sandbox as requested before agy confirms, never unconfirmed 'on'", async () => {
+    const agyScript = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9-test"; exit 0; fi
+echo '{"event":"init","conversation_id":"c-sbox-1","init":{}}'
+echo '{"event":"result","result":{"conversation_id":"c-sbox-1","status":"SUCCESS","response":"ok"}}'
+`;
+    const binPath = path.join(fakeBin, "agy");
+    fs.writeFileSync(binPath, agyScript, { mode: 0o755 });
+    setEnv({ HOME: fakeHome, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`, AGY_SANDBOX: "1" });
+    _resetAuthProbeCache();
+
+    const lines = [];
+    const client = createClient({ directory: tmpDir });
+    await client.sendPrompt(null, "hello", { onProgress: (l) => lines.push(l) });
+    assert.ok(lines.some((l) => l.includes("agy terminal sandbox: requested")), `expected requested line: ${JSON.stringify(lines)}`);
+    assert.equal(lines.some((l) => l.includes("agy terminal sandbox: on")), false, "must not claim sandbox is on before agy confirms");
+  });
+
+  it("logs denied when agy stderr reports sandbox failure and on when confirmed", async () => {
+    const failScript = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9-test"; exit 0; fi
+echo "connecting to sandbox server: connection reset by peer" >&2
+echo '{"event":"result","result":{"conversation_id":"c-sbox-2","status":"SUCCESS","response":"ok"}}'
+`;
+    const binPath = path.join(fakeBin, "agy");
+    fs.writeFileSync(binPath, failScript, { mode: 0o755 });
+    setEnv({ HOME: fakeHome, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`, AGY_SANDBOX: "1" });
+    _resetAuthProbeCache();
+
+    const deniedLines = [];
+    const client = createClient({ directory: tmpDir });
+    await client.sendPrompt(null, "hello", { onProgress: (l) => deniedLines.push(l) });
+    assert.ok(deniedLines.some((l) => l.includes("agy terminal sandbox: requested")));
+    assert.ok(deniedLines.some((l) => l.includes("agy terminal sandbox: denied")));
+
+    const okScript = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9-test"; exit 0; fi
+echo '{"event":"init","conversation_id":"c-sbox-3","init":{"sandbox":true}}'
+echo '{"event":"result","result":{"conversation_id":"c-sbox-3","status":"SUCCESS","response":"ok"}}'
+`;
+    fs.writeFileSync(binPath, okScript, { mode: 0o755 });
+    const okLines = [];
+    await client.sendPrompt(null, "hello", { onProgress: (l) => okLines.push(l) });
+    assert.ok(okLines.some((l) => l.includes("agy terminal sandbox: requested")));
+    assert.ok(okLines.some((l) => l.includes("agy terminal sandbox: on (confirmed by agy)")));
+  });
+});
+
+describe("CLI process group killing, --write gating, --task-file E2BIG, and --review-rounds 0", () => {
+  let tmpDir;
+  let workDir;
+  let dataDir;
+  let fakeHome;
+  let fakeBin;
+  let fakeLog;
+
+  beforeEach(() => {
+    tmpDir = createTmpDir("agy-fixes");
+    workDir = path.join(tmpDir, "work");
+    dataDir = path.join(tmpDir, "opencode-companion-data");
+    fakeHome = path.join(tmpDir, "home");
+    fakeBin = path.join(tmpDir, "bin");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".gemini", "antigravity-cli"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      "fake-token",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, ".gemini", "antigravity-cli", "settings.json"),
+      JSON.stringify({ permissions: { allow: ["command(ls)"], deny: ["command(sudo)"] } }),
+      "utf8",
+    );
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fakeLog = path.join(tmpDir, "agy-args.log");
+    fs.writeFileSync(path.join(fakeBin, "agy"), FAKE_SCRIPT, { mode: 0o755 });
+  });
+
+  afterEach(() => {
+    cleanupTmpDir(tmpDir);
+  });
+
+  it("task --agent coder without --write runs agy in --mode plan; with --write runs accept-edits", () => {
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--backend", "agy", "--agent", "coder", "inspect repo"],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          HOME: fakeHome,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+          AGY_FAKE_LOG: fakeLog,
+        },
+        encoding: "utf8",
+      },
+    );
+    const readArgs = fs.readFileSync(fakeLog, "utf8");
+    assert.match(readArgs, /--mode plan\b/, "without --write, coder must run in plan mode");
+    assert.doesNotMatch(readArgs, /--mode accept-edits\b/);
+
+    fs.writeFileSync(fakeLog, "", "utf8");
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--backend", "agy", "--agent", "coder", "--write", "--review-rounds", "0", "edit repo"],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          HOME: fakeHome,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+          AGY_FAKE_LOG: fakeLog,
+        },
+        encoding: "utf8",
+      },
+    );
+    const writeArgs = fs.readFileSync(fakeLog, "utf8");
+    assert.match(writeArgs, /--mode accept-edits\b/, "with --write, coder keeps accept-edits mode");
+  });
+
+  it("killWithEscalation / sendPrompt timeout kills the CLI process group including grandchild commands", async () => {
+    const gcPidFile = path.join(tmpDir, "gc.pid");
+    const groupScript = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9-test"; exit 0; fi
+sleep 30 &
+echo $! > "${gcPidFile}"
+wait
+`;
+    fs.writeFileSync(path.join(fakeBin, "agy"), groupScript, { mode: 0o755 });
+    setEnv({
+      PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+      HOME: fakeHome,
+      AGY_IDLE_TIMEOUT_MS: "0",
+    });
+    _resetAuthProbeCache();
+
+    const client = createClient({ directory: workDir });
+    await assert.rejects(
+      () => client.sendPrompt(null, "spawn grandchild", { timeoutMs: 250 }),
+      /wall-clock cap/,
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const gcPid = Number(fs.readFileSync(gcPidFile, "utf8").trim());
+    assert.ok(gcPid > 0);
+    assert.throws(() => process.kill(gcPid, 0), /ESRCH/, "grandchild must die with CLI process group on timeout");
+  });
+
+  it("--background --task-file handles >135KiB prompts without E2BIG and marks failed when worker spawn fails", async () => {
+    // 1. 150KiB > Linux 128KiB MAX_ARG_STRLEN: handleTask must spawn task-worker
+    // via --task-file (never --task-text on argv) so the worker starts cleanly.
+    const bigFile = path.join(tmpDir, "big-task.txt");
+    const bigPayload = "MARKER-START\n" + "x".repeat(150 * 1024) + "\nMARKER-END";
+    fs.writeFileSync(bigFile, bigPayload, "utf8");
+
+    const promptCapture = path.join(tmpDir, "captured-prompt.txt");
+    const captureAgy = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9-test"; exit 0; fi
+PREV=""
+for a in "$@"; do
+  if [[ "$PREV" == "--print" ]]; then printf '%s' "$a" > "${promptCapture}"; fi
+  PREV="$a"
+done
+echo '{"event":"result","result":{"conversation_id":"conv-big-1","status":"SUCCESS","response":"BIG-OK"}}'
+`;
+    fs.writeFileSync(path.join(fakeBin, "agy"), captureAgy, { mode: 0o755 });
+
+    const outBig = execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--background", "--backend", "agy", "--task-file", bigFile],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          HOME: fakeHome,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.match(outBig, /OpenCode task started in background:/);
+    const bigJobId = outBig.match(/background:\s*(\S+)/)[1];
+    spawnSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "wait-and-result", "--max-wait", "10", bigJobId],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+        },
+        encoding: "utf8",
+      },
+    );
+    setEnv({ CLAUDE_PLUGIN_DATA: dataDir, OPENCODE_COMPANION_DATA: dataDir });
+    const bigJob = loadState(workDir).jobs.find((j) => j.id === bigJobId);
+    assert.notEqual(bigJob.status, "queued", "worker must actually start rather than staying queued on E2BIG");
+    const bigLog = fs.readFileSync(bigJob.logFile, "utf8");
+    assert.match(bigLog, /Running task\.\.\./, "task-worker must have started and read the 150KiB --task-file");
+
+    // 2. 100KiB --task-file completes end-to-end with full text delivered via prompt file.
+    const medFile = path.join(tmpDir, "med-task.txt");
+    const medPayload = "MED-START\n" + "y".repeat(100 * 1024) + "\nMED-END";
+    fs.writeFileSync(medFile, medPayload, "utf8");
+    const out = execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--background", "--backend", "agy", "--task-file", medFile],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          HOME: fakeHome,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+        },
+        encoding: "utf8",
+      },
+    );
+    const jobId = out.match(/background:\s*(\S+)/)[1];
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "wait-and-result", "--max-wait", "10", jobId],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+        },
+        encoding: "utf8",
+      },
+    );
+    const medJob = loadState(workDir).jobs.find((j) => j.id === jobId);
+    assert.equal(medJob.status, "completed");
+    const captured = fs.readFileSync(promptCapture, "utf8");
+    assert.ok(captured.includes("MED-START") && captured.includes("MED-END"));
+
+    // 3. Spawn failure: PATH has no `node`, so spawnDetached("node", ...) fails with ENOENT.
+    const emptyBin = path.join(tmpDir, "empty-bin");
+    fs.mkdirSync(emptyBin, { recursive: true });
+    const spawnRes = spawn(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--background", "--backend", "agy", "should fail spawn"],
+      {
+        cwd: workDir,
+        env: {
+          HOME: fakeHome,
+          PATH: emptyBin,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const spawnCode = await new Promise((resolve) => spawnRes.on("close", resolve));
+    assert.notEqual(spawnCode, 0, "spawn failure must exit non-zero");
+    const jobsAfter = loadState(workDir).jobs;
+    const failedJob = jobsAfter.find((j) => j.id !== bigJobId && j.id !== jobId);
+    assert.ok(failedJob, "job record should exist");
+    assert.equal(failedJob.status, "failed", "failed worker spawn must mark job failed instead of leaving queued");
+    assert.match(failedJob.errorMessage, /Failed to spawn background worker/);
+  });
+
+  it("--review-rounds 0 skips before/after worktree snapshots and diffs entirely", () => {
+    execFileSync("git", ["init"], { cwd: workDir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: workDir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: workDir });
+    fs.writeFileSync(path.join(workDir, "a.txt"), "one\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: workDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: workDir });
+
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const gitLog = path.join(tmpDir, "git-calls.log");
+    const gitWrapper = `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${gitLog}"
+exec "${realGit}" "$@"
+`;
+    fs.writeFileSync(path.join(fakeBin, "git"), gitWrapper, { mode: 0o755 });
+
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--write", "--review-rounds", "0", "--backend", "agy", "edit something"],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          HOME: fakeHome,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+          AGY_FAKE_LOG: fakeLog,
+        },
+        encoding: "utf8",
+      },
+    );
+
+    const gitCalls = fs.readFileSync(gitLog, "utf8");
+    assert.doesNotMatch(gitCalls, /\bwrite-tree\b/, "snapshotWorktree must not run when --review-rounds 0");
+    assert.doesNotMatch(gitCalls, /\badd --all\b/, "snapshotWorktree must not stage into tmp index when --review-rounds 0");
+    assert.doesNotMatch(gitCalls, /\bdiff --shortstat\b/, "diffTrees shortstat must not run when --review-rounds 0");
+    assert.doesNotMatch(gitCalls, /\bdiff --name-only [0-9a-f]/, "diffTrees name-only must not run when --review-rounds 0");
   });
 });

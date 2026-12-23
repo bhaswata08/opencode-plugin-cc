@@ -99,18 +99,20 @@ export function partitionFindings(findings) {
  * that keeps the bounding rules testable without a model behind them.
  *
  * @param {object} opts
- * @param {(ctx: {round: number, previousFindings?: object[]}) => Promise<{findings?: object[], handoff?: object, usedFallback?: boolean}>} opts.review
+ * @param {(ctx: {round: number, previousFindings?: object[]}) => Promise<{findings?: object[], handoff?: object, usedFallback?: boolean, unparsed?: boolean, raw?: string}>} opts.review
  * @param {(ctx: {round: number, findings: object[]}) => Promise<{handoff?: object, usedFallback?: boolean}>} opts.fix
  * @param {number} [opts.maxRounds] - lower the cap for one dispatch; it cannot be raised past MAX_FIX_ROUNDS
  * @param {boolean} [opts.allowFallback] - keep going after a seat used its fallback
+ * @param {number} [opts.deadline] - epoch ms whole-job deadline
  * @param {(msg: string) => void} [opts.log]
- * @returns {Promise<{status: "clean"|"exhausted"|"halted", reason: string, fixRounds: number, findings: object[], advisory: object[], handoff: object|null}>}
+ * @returns {Promise<{status: "clean"|"exhausted"|"halted"|"unparsed", reason: string, fixRounds: number, findings: object[], advisory: object[], handoff: object|null, rawOutput?: string}>}
  */
 export async function runReviewLoop({
   review,
   fix,
   maxRounds = MAX_FIX_ROUNDS,
   allowFallback = false,
+  deadline,
   log = () => {},
 }) {
   const cap = Math.min(maxRounds, MAX_FIX_ROUNDS);
@@ -120,16 +122,21 @@ export async function runReviewLoop({
   let blocking = [];
   let advisory = [];
 
-  const done = (status, reason, handoff = null) => ({
+  const done = (status, reason, handoff = null, rawOutput = null) => ({
     status,
     reason,
     fixRounds,
     findings: blocking,
     advisory,
     handoff,
+    ...(rawOutput != null ? { rawOutput } : {}),
   });
 
   for (;;) {
+    if (Number.isFinite(deadline) && Date.now() >= deadline) {
+      return done("halted", "whole-job deadline exceeded");
+    }
+
     let result;
     try {
       result = await review(
@@ -147,6 +154,15 @@ export async function runReviewLoop({
       log("Review loop halted: the reviewer fell back to its backup seat.");
       return done("halted", "reviewer used its fallback seat");
     }
+    if (result?.unparsed || (result?.findings == null && result?.raw !== undefined)) {
+      log("Review loop stopped: reviewer output was not parseable JSON.");
+      return done(
+        "unparsed",
+        round === 1 ? "reviewer output was not parseable JSON" : "verify pass output was not parseable JSON",
+        null,
+        result?.raw ?? "",
+      );
+    }
 
     const split = partitionFindings(result?.findings);
     blocking = split.blocking;
@@ -161,6 +177,10 @@ export async function runReviewLoop({
         "exhausted",
         `${blocking.length} blocking finding(s) still open after ${cap} fix round(s)`,
       );
+    }
+
+    if (Number.isFinite(deadline) && Date.now() >= deadline) {
+      return done("halted", "whole-job deadline exceeded");
     }
 
     let fixResult;
@@ -211,6 +231,11 @@ export function renderLoopOutcome(loop) {
     lines.push(`Review loop: clean after ${rounds}.`);
   } else if (loop.status === "exhausted") {
     lines.push(`Review loop: stopped at the cap after ${rounds}. ${loop.reason}`);
+  } else if (loop.status === "unparsed") {
+    lines.push(`Review loop: unparsed reviewer output after ${rounds}. ${loop.reason}`);
+    if (loop.rawOutput) {
+      lines.push("", "Raw reviewer output:", loop.rawOutput);
+    }
   } else {
     lines.push(`Review loop: halted after ${rounds}. ${loop.reason}`);
     if (loop.handoff) {
@@ -256,6 +281,7 @@ export function recentLoopVerdict(jobs, now = Date.now()) {
   let bestAt = -Infinity;
   for (const job of jobs) {
     const loop = job?.reviewLoop;
+    if (loop?.status === "unparsed") continue;
     const at = loop?.completedAt ? new Date(loop.completedAt).getTime() : NaN;
     if (!Number.isFinite(at)) continue;
     if (now - at > LOOP_VERDICT_TTL_MS) continue;

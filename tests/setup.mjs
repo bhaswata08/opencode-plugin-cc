@@ -29,6 +29,12 @@ process.env.OPENCODE_COMPANION_DATA = root;
 // directory either.
 delete process.env.CLAUDE_PLUGIN_DATA;
 
+// The codex runner reads forbidden rules from $CODEX_HOME/rules to decide
+// whether a write seat may leave the sandbox. Point it at an empty folder so
+// the user's real ~/.codex/rules cannot change what the tests see; tests that
+// need a floor set CODEX_HOME themselves.
+process.env.CODEX_HOME = path.join(root, "codex-home");
+
 process.on("exit", () => {
   try {
     fs.rmSync(root, { recursive: true, force: true });

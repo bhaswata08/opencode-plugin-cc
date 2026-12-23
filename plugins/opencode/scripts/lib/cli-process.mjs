@@ -2,10 +2,105 @@
 // CLI-per-prompt transports (agy-runner.mjs, codex-runner.mjs).
 
 import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
 
 const IS_WINDOWS = process.platform === "win32";
 
 export const EXIT_DRAIN_GRACE_MS = 500;
+
+const groupOwnedProcs = new WeakSet();
+
+function isProcessGroupLeader(pid) {
+  if (!pid || IS_WINDOWS) return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rparen = stat.lastIndexOf(")");
+    if (rparen === -1) return false;
+    const fields = stat.slice(rparen + 2).trim().split(/\s+/);
+    const pgrp = Number(fields[2]);
+    return pgrp === pid;
+  } catch {
+    return false;
+  }
+}
+
+function isGroupOwned(proc) {
+  if (!proc || IS_WINDOWS || !proc.pid) return false;
+  return groupOwnedProcs.has(proc) || isProcessGroupLeader(proc.pid);
+}
+
+function signalProcessOrGroup(proc, sig, isGroup = isGroupOwned(proc)) {
+  if (!IS_WINDOWS && proc?.pid && isGroup) {
+    try {
+      process.kill(-proc.pid, sig);
+      return true;
+    } catch {
+      // Group may already be gone or not a group leader; fall back below.
+    }
+  }
+  try {
+    proc.kill(sig);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function destroyStdioStreams(proc) {
+  try { proc?.stdin?.destroy(); } catch {}
+  try { proc?.stdout?.destroy(); } catch {}
+  try { proc?.stderr?.destroy(); } catch {}
+}
+
+/**
+ * Spawn a CLI child process in its own process group on POSIX so signals
+ * target the CLI and any shell grandchildren together.
+ * @param {string} bin
+ * @param {string[]} args
+ * @param {import("node:child_process").SpawnOptions} [opts]
+ * @returns {import("node:child_process").ChildProcess}
+ */
+export function spawnCli(bin, args, opts = {}) {
+  const detached = opts.detached ?? !IS_WINDOWS;
+  const proc = spawn(bin, args, { ...opts, detached });
+  if (detached && !IS_WINDOWS) {
+    groupOwnedProcs.add(proc);
+  }
+  return proc;
+}
+
+/**
+ * Resolve the whole-job deadline budget in milliseconds.
+ * Honors OPENCODE_JOB_TIMEOUT_MS if set; otherwise takes the max of any
+ * configured per-backend caps, defaulting to 14,400,000ms (4h).
+ * @param {number} [defaultMs]
+ * @returns {number}
+ */
+export function resolveJobTimeoutMs(defaultMs = 14_400_000) {
+  const explicit = Number(process.env.OPENCODE_JOB_TIMEOUT_MS);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const configured = [
+    process.env.AGY_PRINT_TIMEOUT_MS,
+    process.env.CODEX_EXEC_TIMEOUT_MS,
+    process.env.OPENCODE_PROMPT_TIMEOUT_MS,
+  ]
+    .map((v) => Number(v))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  return configured.length > 0 ? Math.max(...configured) : defaultMs;
+}
+
+/**
+ * Compute remaining time up to `deadline` capped by `capMs`.
+ * @param {number|undefined} deadline
+ * @param {number} capMs
+ * @returns {{ timeoutMs: number, expired: boolean }}
+ */
+export function remainingFromDeadline(deadline, capMs) {
+  if (!Number.isFinite(deadline)) return { timeoutMs: capMs, expired: false };
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return { timeoutMs: 0, expired: true };
+  return { timeoutMs: Math.min(capMs, remaining), expired: false };
+}
 
 /**
  * Return true on Windows when `bin` is a script shim (.cmd/.bat/.ps1) that
@@ -130,17 +225,19 @@ export function countChildren(pid) {
 }
 
 /**
- * Send SIGTERM to `proc` and escalate to SIGKILL after 10s.
+ * Send SIGTERM to `proc` (or its process group when detached) and escalate to
+ * SIGKILL after 10s.
  * @param {import("node:child_process").ChildProcess} proc
  * @param {(() => void)|null} [onHardKill]
  * @returns {() => void} cancel escalation timer
  */
 export function killWithEscalation(proc, onHardKill = null) {
-  try { proc.kill("SIGTERM"); } catch { /* already gone */ }
+  const isGroup = isGroupOwned(proc);
+  signalProcessOrGroup(proc, "SIGTERM", isGroup);
   // Escalate so a wedged child cannot outlive the timeout. Unref'd:
   // the primary close/error handlers below already settle the wait.
   const esc = setTimeout(() => {
-    try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+    signalProcessOrGroup(proc, "SIGKILL", isGroup);
     if (onHardKill) {
       const hard = setTimeout(onHardKill, 2_000);
       hard.unref?.();
@@ -194,13 +291,14 @@ export function waitForProcess(proc, {
   graceMs = EXIT_DRAIN_GRACE_MS,
   onTimeout = null,
 } = {}) {
+  const isGroup = isGroupOwned(proc);
   return new Promise((resolve) => {
     let settled = false;
     let exitCode = null;
     let timer = null;
     let graceTimer = null;
 
-    function settle(code) {
+    function settle(code, { killGroup = false } = {}) {
       if (settled) return;
       settled = true;
       if (timer) {
@@ -211,27 +309,31 @@ export function waitForProcess(proc, {
         clearTimeout(graceTimer);
         graceTimer = null;
       }
+      if (killGroup && !IS_WINDOWS && isGroup && proc?.pid) {
+        try { process.kill(-proc.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+      destroyStdioStreams(proc);
       resolve(code ?? 1);
     }
 
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timer = setTimeout(() => {
         try { onTimeout?.(); } catch {}
-        killWithEscalation(proc, () => settle(1));
+        killWithEscalation(proc, () => settle(1, { killGroup: true }));
       }, timeoutMs);
     }
 
     if (proc.exitCode !== null || proc.signalCode !== null) {
       exitCode = proc.exitCode ?? (proc.signalCode ? 1 : 0);
       graceTimer = setTimeout(() => {
-        settle(exitCode);
+        settle(exitCode, { killGroup: true });
       }, graceMs);
       graceTimer.unref?.();
     } else {
       proc.on("exit", (code, signal) => {
         exitCode = code ?? (signal ? 1 : 0);
         graceTimer = setTimeout(() => {
-          settle(exitCode);
+          settle(exitCode, { killGroup: true });
         }, graceMs);
         graceTimer.unref?.();
       });
@@ -256,10 +358,11 @@ export function waitForProcess(proc, {
  */
 export function runCliBinary(bin, args, { timeoutMs = 15_000 } = {}) {
   return new Promise((resolve) => {
-    const proc = spawn(bin, args, {
+    const proc = spawnCli(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
       shell: needsWindowsShell(bin),
     });
+    const isGroup = isGroupOwned(proc);
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -267,11 +370,11 @@ export function runCliBinary(bin, args, { timeoutMs = 15_000 } = {}) {
     let graceTimer = null;
 
     const timer = setTimeout(() => {
-      try { proc.kill("SIGKILL"); } catch { /* already gone */ }
-      settle(1, `${stderr}\n(timed out after ${timeoutMs}ms)`);
+      signalProcessOrGroup(proc, "SIGKILL", isGroup);
+      settle(1, `${stderr}\n(timed out after ${timeoutMs}ms)`, { killGroup: true });
     }, timeoutMs);
 
-    function settle(code, errText) {
+    function settle(code, errText, { killGroup = false } = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -279,6 +382,10 @@ export function runCliBinary(bin, args, { timeoutMs = 15_000 } = {}) {
         clearTimeout(graceTimer);
         graceTimer = null;
       }
+      if (killGroup && !IS_WINDOWS && isGroup && proc?.pid) {
+        try { process.kill(-proc.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+      destroyStdioStreams(proc);
       resolve({
         stdout,
         stderr: errText !== undefined ? errText : stderr,
@@ -291,12 +398,12 @@ export function runCliBinary(bin, args, { timeoutMs = 15_000 } = {}) {
 
     if (proc.exitCode !== null || proc.signalCode !== null) {
       exitCode = proc.exitCode ?? (proc.signalCode ? 1 : 0);
-      graceTimer = setTimeout(() => settle(exitCode), EXIT_DRAIN_GRACE_MS);
+      graceTimer = setTimeout(() => settle(exitCode, undefined, { killGroup: true }), EXIT_DRAIN_GRACE_MS);
       graceTimer.unref?.();
     } else {
       proc.on("exit", (code, signal) => {
         exitCode = code ?? (signal ? 1 : 0);
-        graceTimer = setTimeout(() => settle(exitCode), EXIT_DRAIN_GRACE_MS);
+        graceTimer = setTimeout(() => settle(exitCode, undefined, { killGroup: true }), EXIT_DRAIN_GRACE_MS);
         graceTimer.unref?.();
       });
     }
@@ -388,9 +495,78 @@ export function createIdleWatchdog(proc, {
  * Track in-flight CLI child processes keyed by requested session id so
  * abortSession can terminate the live process without stale-entry shadowing.
  */
+const allTrackers = new Set();
+
+/**
+ * SIGTERM every tracked in-flight CLI (its whole process group when it leads
+ * one). Returns the signalled { proc, isGroup } entries so a caller that is
+ * about to exit can escalate itself; the per-abort escalation timers are
+ * unref'd and would never fire once the process exits.
+ * @returns {Array<{ proc: import("node:child_process").ChildProcess, isGroup: boolean }>}
+ */
+export function abortAllTracked() {
+  const out = [];
+  for (const tracker of allTrackers) {
+    for (const entry of tracker.entries()) {
+      const isGroup = isGroupOwned(entry.proc);
+      if (signalProcessOrGroup(entry.proc, "SIGTERM", isGroup)) {
+        out.push({ proc: entry.proc, isGroup });
+      }
+    }
+  }
+  return out;
+}
+
+function groupOrProcAlive(proc, isGroup) {
+  if (!proc?.pid) return false;
+  try {
+    process.kill(isGroup ? -proc.pid : proc.pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/**
+ * Install SIGTERM/SIGINT handlers for a worker process: abort tracked CLI
+ * process groups (the CLI is detached into its own group, so a bare SIGTERM to
+ * the worker would orphan it), escalate to SIGKILL after `graceMs`, then exit.
+ * @param {{ graceMs?: number, exit?: (code: number) => void }} [opts]
+ */
+export function installWorkerTerminationHandlers({ graceMs = 3_000, exit = (c) => process.exit(c) } = {}) {
+  let terminating = false;
+  const onSignal = (sig) => {
+    if (terminating) return;
+    terminating = true;
+    const code = sig === "SIGINT" ? 130 : 143;
+    const targets = abortAllTracked();
+    if (targets.length === 0) {
+      exit(code);
+      return;
+    }
+    const started = Date.now();
+    const poll = setInterval(() => {
+      const alive = targets.filter((t) => groupOrProcAlive(t.proc, t.isGroup));
+      if (alive.length === 0) {
+        clearInterval(poll);
+        exit(code);
+      } else if (Date.now() - started >= graceMs) {
+        clearInterval(poll);
+        for (const t of alive) signalProcessOrGroup(t.proc, "SIGKILL", t.isGroup);
+        exit(code);
+      }
+    }, 50);
+  };
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGINT", () => onSignal("SIGINT"));
+}
+
 export function createProcTracker() {
   const inflight = new Map();
-  return {
+  const tracker = {
+    entries() {
+      return [...inflight.values()];
+    },
     track(key, proc) {
       const entry = { proc, requestedId: key, startedAt: Date.now() };
       inflight.set(`req:${key ?? ""}`, entry);
@@ -404,10 +580,15 @@ export function createProcTracker() {
     abort(id) {
       const entry = inflight.get(`req:${id ?? ""}`) ?? null;
       if (!entry) return false;
-      try { entry.proc.kill("SIGTERM"); } catch { return false; }
-      const esc = setTimeout(() => { try { entry.proc.kill("SIGKILL"); } catch { /* already gone */ } }, 5_000);
+      const isGroup = isGroupOwned(entry.proc);
+      if (!signalProcessOrGroup(entry.proc, "SIGTERM", isGroup)) return false;
+      const esc = setTimeout(() => {
+        signalProcessOrGroup(entry.proc, "SIGKILL", isGroup);
+      }, 5_000);
       esc.unref?.();
       return true;
     },
   };
+  allTrackers.add(tracker);
+  return tracker;
 }

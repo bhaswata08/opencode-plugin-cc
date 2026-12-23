@@ -493,4 +493,185 @@ await new Promise((r) => setTimeout(r, 60000));
       assert.ok(!("pid" in parsed), "lock pid must not appear in state.json");
     });
   });
+
+  it(
+    "a writer that stalls after mutator before rename re-verifies lock and retries instead of overwriting",
+    { timeout: 120000 },
+    async () => {
+      await withThrowawayDataDir(async (dataDir) => {
+        const scratchDir = createTmpDir("opencode-lock-prerename");
+        try {
+          const workspace = "/test/lock-prerename-ws";
+          const readyA = path.join(scratchDir, "ready-A");
+          const goA = path.join(scratchDir, "go-A");
+          const doneA = path.join(scratchDir, "done-A");
+
+          // Writer A completes mutator AND passes the post-mutator check, then
+          // stalls while writing state.json.tmp.<pid> right BEFORE renameSync.
+          const writerAFile = path.join(scratchDir, "writer-a-prerename.mjs");
+          fs.writeFileSync(
+            writerAFile,
+            `import fs from "node:fs";
+import { updateState } from ${JSON.stringify(stateUrl)};
+const workspace = process.argv[2];
+const dir = process.argv[3];
+const origWrite = fs.writeFileSync;
+let stalledOnce = false;
+fs.writeFileSync = function patchedWrite(file, data, opts) {
+  const res = origWrite.call(fs, file, data, opts);
+  if (!stalledOnce && typeof file === "string" && file.endsWith(\`.tmp.\${process.pid}\`)) {
+    stalledOnce = true;
+    origWrite.call(fs, \`\${dir}/ready-A\`, "ready", "utf8");
+    const deadline = Date.now() + 30000;
+    while (!fs.existsSync(\`\${dir}/go-A\`)) {
+      if (Date.now() > deadline) throw new Error("writer A: timed out waiting for go-A");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  return res;
+};
+updateState(workspace, (state) => {
+  state.jobs = state.jobs ?? [];
+  if (!state.jobs.some((j) => j.id === "writer-A-late")) {
+    state.jobs.push({ id: "writer-A-late", status: "running" });
+  }
+});
+origWrite.call(fs, \`\${dir}/done-A\`, "done", "utf8");
+`,
+            "utf8",
+          );
+
+          const writerBFile = path.join(scratchDir, "writer-b-prerename.mjs");
+          fs.writeFileSync(
+            writerBFile,
+            `import { upsertJob } from ${JSON.stringify(stateUrl)};
+upsertJob(process.argv[2], { id: "writer-B-winner", status: "completed" });
+`,
+            "utf8",
+          );
+
+          const a = spawnObserved(writerAFile, [workspace, scratchDir], {
+            ...process.env,
+            OPENCODE_COMPANION_DATA: dataDir,
+          });
+          try {
+            await waitForFile(readyA, 30000, "writer A stalled before renameSync");
+
+            const lockPath = stateLockPath(workspace);
+            const lockData = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+            const old = Date.now() - (STATE_LOCK_STALE_MS + 5000);
+            lockData.createdAt = old;
+            fs.writeFileSync(lockPath, JSON.stringify(lockData), "utf8");
+            fs.utimesSync(lockPath, new Date(old), new Date(old));
+
+            const b = spawnObserved(writerBFile, [workspace], {
+              ...process.env,
+              OPENCODE_COMPANION_DATA: dataDir,
+            });
+            const bRes = await b.waitForExit(60000, "writer B");
+            assert.equal(bRes.code, 0, `writer B failed: ${b.getStderr()}`);
+
+            fs.writeFileSync(goA, "go", "utf8");
+            await waitForFile(doneA, 30000, "writer A to finish");
+            const aRes = await a.waitForExit(30000, "writer A");
+            assert.equal(aRes.code, 0, `writer A failed: ${a.getStderr()}`);
+
+            const ids = new Set((loadState(workspace).jobs ?? []).map((j) => j.id));
+            assert.ok(ids.has("writer-B-winner"), "writer B's commit must survive when writer A stalls before renameSync");
+            assert.ok(ids.has("writer-A-late"), "writer A must retry and commit on top of writer B");
+          } finally {
+            try { a.child.kill("SIGKILL"); } catch {}
+          }
+        } finally {
+          cleanupTmpDir(scratchDir);
+        }
+      });
+    },
+  );
+
+  it(
+    "OPENCODE_MAX_CONCURRENT admission is atomic across concurrent dispatches",
+    { timeout: 60000 },
+    async () => {
+      await withThrowawayDataDir(async (dataDir) => {
+        const scratchDir = createTmpDir("opencode-admit-race");
+        try {
+          const companionPath = path.join(
+            here,
+            "..",
+            "plugins",
+            "opencode",
+            "scripts",
+            "opencode-companion.mjs",
+          );
+          const ws1 = path.join(scratchDir, "ws1");
+          const ws2 = path.join(scratchDir, "ws2");
+          const binDir = path.join(scratchDir, "bin");
+          const homeDir = path.join(scratchDir, "home");
+          fs.mkdirSync(ws1, { recursive: true });
+          fs.mkdirSync(ws2, { recursive: true });
+          fs.mkdirSync(binDir, { recursive: true });
+          fs.mkdirSync(path.join(homeDir, ".gemini", "antigravity-cli"), { recursive: true });
+          fs.writeFileSync(
+            path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+            "tok",
+          );
+          fs.writeFileSync(
+            path.join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+            JSON.stringify({ permissions: { allow: ["command(ls)"], deny: ["command(sudo)"] } }),
+          );
+          const fakeAgy = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9"; exit 0; fi
+sleep 2
+echo '{"event":"result","result":{"conversation_id":"c-race","status":"SUCCESS","response":"ok"}}'
+`;
+          const fakeAgyPath = path.join(binDir, "agy");
+          fs.writeFileSync(fakeAgyPath, fakeAgy, { mode: 0o755 });
+
+          const procs = [ws1, ws2, ws1].map((cwd) => {
+            const child = spawn(
+              process.execPath,
+              [companionPath, "task", "--background", "--write", "--agent", "coder", "--backend", "agy", "--review-rounds", "0", "work"],
+              {
+                cwd,
+                env: {
+                  ...process.env,
+                  HOME: homeDir,
+                  AGY_BINARY: fakeAgyPath,
+                  CLAUDE_PLUGIN_DATA: dataDir,
+                  OPENCODE_COMPANION_DATA: dataDir,
+                  OPENCODE_MAX_CONCURRENT: "1",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+              },
+            );
+            let stderr = "";
+            child.stderr.on("data", (d) => (stderr += d));
+            return {
+              child,
+              getStderr: () => stderr,
+              done: new Promise((resolve) => child.on("close", (code) => resolve(code))),
+            };
+          });
+
+          const codes = await Promise.all(procs.map((p) => p.done));
+          const admitted = codes.filter((c) => c === 0).length;
+          const refused = codes.filter((c) => c !== 0).length;
+          assert.equal(admitted, 1, `expected exactly 1 admitted dispatch, got codes=${JSON.stringify(codes)} stderrs=${JSON.stringify(procs.map((p) => p.getStderr()))}`);
+          assert.equal(refused, 2, `expected 2 refused dispatches, got codes=${JSON.stringify(codes)}`);
+          // Cancel the admitted worker so fakeAgy sleep doesn't linger
+          for (const ws of [ws1, ws2]) {
+            for (const j of loadState(ws).jobs ?? []) {
+              if (j.pid) {
+                try { process.kill(-j.pid, "SIGKILL"); } catch {}
+                try { process.kill(j.pid, "SIGKILL"); } catch {}
+              }
+            }
+          }
+        } finally {
+          cleanupTmpDir(scratchDir);
+        }
+      });
+    },
+  );
 });

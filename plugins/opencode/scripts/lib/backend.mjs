@@ -132,10 +132,15 @@ export async function getBackendVersion(backend) {
  * @returns {string|null}
  */
 export function effectiveSessionId(workspace, jobId, prevId, response) {
+  const sessionBackend = response?.agy ? "agy" : response?.codex ? "codex" : undefined;
   const cid = response?.agy?.conversation_id ?? response?.codex?.thread_id;
   if (cid && cid !== prevId) {
     try {
-      upsertJob(workspace, { id: jobId, opencodeSessionId: cid });
+      upsertJob(workspace, {
+        id: jobId,
+        opencodeSessionId: cid,
+        ...(sessionBackend ? { sessionBackend } : {}),
+      });
     } catch {
       // State write failure must not fail the job that just succeeded.
     }

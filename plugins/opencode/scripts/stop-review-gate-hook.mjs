@@ -82,6 +82,7 @@ async function main() {
 
     const response = await client.sendPrompt(session.id, prompt, {
       agent: "plan", // read-only review
+      write: false,
     });
 
     // Extract the verdict

@@ -11,6 +11,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  FULL_ACCESS,
+  countForbiddenRules,
+  readDenyFloor,
   agentToSandbox,
   buildCodexPrompt,
   buildExecArgs,
@@ -89,6 +92,64 @@ describe("codex agentToSandbox", () => {
     assert.equal(agentToSandbox(""), "read-only");
     assert.equal(agentToSandbox("rescue"), "read-only");
     assert.equal(agentToSandbox("unknown-seat"), "read-only");
+  });
+
+  it("forces read-only when write is false regardless of agent", () => {
+    assert.equal(agentToSandbox("coder", { write: false }), "read-only");
+    assert.equal(agentToSandbox("build", { write: false }), "read-only");
+    assert.equal(agentToSandbox("coder", { write: true }), "workspace-write");
+    const execArgs = buildExecArgs("inspect", { directory: "/repo", agent: "coder", write: false });
+    assert.equal(execArgs[execArgs.indexOf("-s") + 1], "read-only");
+    const resumeArgs = buildExecArgs("follow", { agent: "coder", write: false, sessionId: "t-1" });
+    assert.ok(resumeArgs.includes('sandbox_mode="read-only"'));
+  });
+});
+
+describe("codex full-access coder", () => {
+  it("gives write seats full access only when the caller says the floor holds", () => {
+    assert.equal(agentToSandbox("coder", { fullAccess: true }), FULL_ACCESS);
+    assert.equal(agentToSandbox("build", { fullAccess: true }), FULL_ACCESS);
+    assert.equal(agentToSandbox("coder", { fullAccess: false }), "workspace-write");
+    assert.equal(agentToSandbox("reviewer", { fullAccess: true }), "read-only");
+    assert.equal(agentToSandbox("unknown", { fullAccess: true }), "read-only");
+    assert.equal(agentToSandbox("coder", { write: false, fullAccess: true }), "read-only");
+  });
+
+  it("passes the bypass flag instead of -s or sandbox_mode, new and resumed", () => {
+    const args = buildExecArgs("go", { directory: "/repo", agent: "coder", fullAccess: true });
+    assert.ok(args.includes("--dangerously-bypass-approvals-and-sandbox"));
+    assert.equal(args.includes("-s"), false);
+    const resume = buildExecArgs("go", { agent: "coder", fullAccess: true, sessionId: "t-1" });
+    assert.ok(resume.includes("--dangerously-bypass-approvals-and-sandbox"));
+    assert.equal(resume.some((a) => a.startsWith("sandbox_mode=")), false);
+    assert.ok(resume.indexOf("--dangerously-bypass-approvals-and-sandbox") < resume.indexOf("--"));
+  });
+
+  it("never bypasses for a read-only seat", () => {
+    const args = buildExecArgs("x", { directory: "/repo", agent: "reviewer", fullAccess: true });
+    assert.equal(args.includes("--dangerously-bypass-approvals-and-sandbox"), false);
+    assert.equal(args[args.indexOf("-s") + 1], "read-only");
+  });
+
+  it("counts only forbidden prefix rules", () => {
+    const text = [
+      'prefix_rule(pattern=["git", "push"], decision="forbidden")',
+      '  prefix_rule(pattern=["sudo"], decision = "forbidden", justification="x")',
+      'prefix_rule(pattern=["ls"], decision="allow")',
+      '# prefix_rule(pattern=["rm"], decision="forbidden")',
+    ].join("\n");
+    assert.equal(countForbiddenRules(text), 2);
+    assert.equal(countForbiddenRules(""), 0);
+  });
+
+  it("reads the floor from CODEX_HOME/rules/*.rules and tolerates a missing dir", () => {
+    const home = fs.mkdtempSync(path.join(path.dirname(process.env.CODEX_HOME), "floor-"));
+    assert.equal(readDenyFloor(home).forbidden, 0);
+    fs.mkdirSync(path.join(home, "rules"));
+    fs.writeFileSync(path.join(home, "rules", "deny.rules"), 'prefix_rule(pattern=["sudo"], decision="forbidden")\n');
+    fs.writeFileSync(path.join(home, "rules", "notes.txt"), 'prefix_rule(pattern=["x"], decision="forbidden")\n');
+    assert.deepEqual(readDenyFloor(home), { dir: path.join(home, "rules"), forbidden: 1 });
+    fs.rmSync(home, { recursive: true, force: true });
   });
 });
 
@@ -533,6 +594,13 @@ if [[ "$PROMPT" == *"MAKE-UNKNOWN-ITEMS"* ]]; then
   exit 0
 fi
 
+if [[ "$PROMPT" == *"MAKE-NONZERO-PARTIAL"* ]]; then
+  echo "{\\"type\\":\\"thread.started\\",\\"thread_id\\":\\"$THREAD_ID\\"}"
+  echo '{"type":"turn.started"}'
+  echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"working partial output"}}'
+  exit 1
+fi
+
 if [[ "$PROMPT" == *"MAKE-IDLE-SILENT"* ]]; then
   echo "{\\"type\\":\\"thread.started\\",\\"thread_id\\":\\"$THREAD_ID\\"}"
   echo '{"type":"turn.started"}'
@@ -816,7 +884,7 @@ describe("codex client against fake binary", () => {
       assert.equal(job.status, "completed", job.errorMessage);
       assert.equal(job.backend, "codex");
       const execLine = loggedArgs().split("\n").find((line) => line.startsWith(`exec --json -C ${workDir} `));
-      assert.match(execLine, /-s read-only -m gpt-6\.2-astra -c model_reasoning_effort=xhigh(?: |$)/);
+      assert.match(execLine, /-s read-only -m gpt-6\.3-astra -c model_reasoning_effort=xhigh(?: |$)/);
     }
   });
 
@@ -825,5 +893,133 @@ describe("codex client against fake binary", () => {
     assert.equal(__test.execTimeoutMs(), 12345);
     assert.equal(__test.idleTimeoutMs(), 2345);
     assert.equal(__test.maxIdleExtensions(), 3);
+  });
+
+  it("nonzero exit without turn.completed is an error even with intermediate agent_message, keeping partial text", async () => {
+    const client = createClient({ directory: tmpDir });
+    const err = await client.sendPrompt(null, "MAKE-NONZERO-PARTIAL", {}).then(
+      () => { throw new Error("should have thrown"); },
+      (e) => e,
+    );
+    assert.equal(err.codexStatus, "EXIT_NONZERO");
+    assert.equal(err.partialText, "working partial output");
+    assert.match(err.message, /exited 1 without completing turn/);
+    assert.match(err.message, /working partial output/);
+    assert.equal(err.conversationId, "01a23fae-7688-7b53-bb5e-c1f906dbacad");
+  });
+
+  it("handler-level: task --backend codex --agent coder without --write runs read-only", () => {
+    const workDir = path.join(tmpDir, "ro-work");
+    const dataDir = path.join(tmpDir, "opencode-companion-data-ro");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--backend", "codex", "--agent", "coder", "read only check"],
+      {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          CODEX_BINARY: fakeBinPath,
+          CODEX_HOME: fakeHome,
+          CODEX_FAKE_LOG: fakeLog,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_DATA: dataDir,
+        },
+        encoding: "utf8",
+      },
+    );
+    const log = loggedArgs();
+    assert.match(log, /-s read-only\b/, "without --write, coder must run codex read-only");
+    assert.doesNotMatch(log, /-s workspace-write\b/);
+  });
+
+  it("handler-level: --resume-last resumes on the fallback backend that owns session id and never crosses backends", () => {
+    const workDir = path.join(tmpDir, "resume-work");
+    const dataDir = path.join(tmpDir, "opencode-companion-data-res");
+    const agyHome = path.join(tmpDir, "agy-home");
+    const agyBinDir = path.join(tmpDir, "agy-bin");
+    const agyLog = path.join(tmpDir, "agy-resume.log");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(agyHome, ".gemini", "antigravity-cli"), { recursive: true });
+    fs.writeFileSync(
+      path.join(agyHome, ".gemini", "antigravity-cli", "settings.json"),
+      JSON.stringify({ permissions: { allow: ["command(ls)"], deny: ["command(sudo)"] } }),
+      "utf8",
+    );
+    fs.mkdirSync(agyBinDir, { recursive: true });
+    const fakeAgy = `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${agyLog}"
+if [[ "$1" == "--version" ]]; then echo "9.9.9-test"; exit 0; fi
+if [[ "$1" == "models" ]]; then
+  if [[ "$AGY_FAKE_AUTH" == "fail" ]]; then echo "not logged in" >&2; exit 1; fi
+  printf 'model-a\\tModel A\\n'; exit 0
+fi
+echo '{"event":"result","result":{"conversation_id":"agy-fresh-conv","status":"SUCCESS","response":"AGY-OK"}}'
+`;
+    const fakeAgyPath = path.join(agyBinDir, "agy");
+    fs.writeFileSync(fakeAgyPath, fakeAgy, { mode: 0o755 });
+
+    const baseEnv = {
+      ...process.env,
+      HOME: agyHome,
+      AGY_BINARY: fakeAgyPath,
+      CODEX_BINARY: fakeBinPath,
+      CODEX_HOME: fakeHome,
+      CODEX_FAKE_LOG: fakeLog,
+      CLAUDE_PLUGIN_DATA: dataDir,
+      OPENCODE_COMPANION_DATA: dataDir,
+      OPENCODE_COMPANION_SESSION_ID: "resume-fb-sess",
+      OPENCODE_BACKEND: undefined,
+    };
+
+    // 1. Coder primary (agy) fails not logged in -> falls back to codex.
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--write", "--review-rounds", "0", "--agent", "coder", "initial work"],
+      {
+        cwd: workDir,
+        env: { ...baseEnv, AGY_FAKE_AUTH: "fail" },
+        encoding: "utf8",
+      },
+    );
+    setEnv({ CLAUDE_PLUGIN_DATA: dataDir, OPENCODE_COMPANION_DATA: dataDir });
+    const firstJob = loadState(workDir).jobs[0];
+    assert.equal(firstJob.backend, "codex");
+    assert.equal(firstJob.sessionBackend, "codex");
+    assert.equal(firstJob.opencodeSessionId, "01a23fae-7688-7b53-bb5e-c1f906dbacad");
+
+    // 2. --resume-last without --backend (agy now healthy): must resume on codex, NOT pass codex thread id to agy.
+    fs.writeFileSync(agyLog, "", "utf8");
+    fs.writeFileSync(fakeLog, "", "utf8");
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--resume-last", "--write", "--review-rounds", "0", "--agent", "coder", "follow up"],
+      {
+        cwd: workDir,
+        env: { ...baseEnv, AGY_FAKE_AUTH: undefined },
+        encoding: "utf8",
+      },
+    );
+    const codexResumeLog = fs.readFileSync(fakeLog, "utf8");
+    assert.match(codexResumeLog, /exec resume --json.*01a23fae-7688-7b53-bb5e-c1f906dbacad/);
+    assert.equal(fs.readFileSync(agyLog, "utf8").includes("01a23fae-7688-7b53-bb5e-c1f906dbacad"), false);
+
+    // 3. --resume-last with explicit --backend agy: must warn and start fresh without passing codex thread id.
+    fs.writeFileSync(agyLog, "", "utf8");
+    execFileSync(
+      process.execPath,
+      [COMPANION_SCRIPT, "task", "--resume-last", "--backend", "agy", "fresh on agy"],
+      {
+        cwd: workDir,
+        env: { ...baseEnv, AGY_FAKE_AUTH: undefined },
+        encoding: "utf8",
+      },
+    );
+    const agyArgs = fs.readFileSync(agyLog, "utf8");
+    assert.equal(agyArgs.includes("01a23fae-7688-7b53-bb5e-c1f906dbacad"), false, "must never pass codex thread id to agy");
+    assert.equal(agyArgs.includes("--conversation"), false, "explicit mismatched backend must start fresh");
   });
 });

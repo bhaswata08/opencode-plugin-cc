@@ -9,23 +9,22 @@ import process from "node:process";
 import fs from "node:fs";
 
 import { parseArgs, extractTaskText } from "./lib/args.mjs";
-import { spawnDetached } from "./lib/process.mjs";
+import { spawnDetached, runCommand, getProcessStartTime, verifyProcessIdentity, collectDescendants, terminateProcessTree } from "./lib/process.mjs";
 import { isServerRunning, ensureServer, createClient, connect, resolveBackendName, validateBackend, effectiveSessionId, isBackendInstalled, getBackendVersion, isCliBackend, backendLabel } from "./lib/backend.mjs";
 import { resolveWorkspace } from "./lib/workspace.mjs";
-import { loadState, updateState, upsertJob, generateJobId, jobDataPath, jobLogPath, listActiveJobs, hasWorkspaceState } from "./lib/state.mjs";
+import { loadState, updateState, upsertJob, generateJobId, jobDataPath, jobLogPath, jobPromptPath, listActiveJobs, hasWorkspaceState, stateRoot, withAdmissionLock } from "./lib/state.mjs";
 import { buildStatusSnapshot, resolveResultJob, resolveCancelableJob, enrichJob, matchJobReference } from "./lib/job-control.mjs";
 import { createJobRecord, runTrackedJob, getClaudeSessionId } from "./lib/tracked-jobs.mjs";
 import { renderStatus, renderResult, renderReview, renderSetup, renderClear } from "./lib/render.mjs";
 import { buildReviewPrompt, buildTaskPrompt, buildFixPrompt, buildVerifyPrompt, buildTreeContext } from "./lib/prompts.mjs";
 import { getDiff, getStatus as getGitStatus, parseShortstat, snapshotWorktree, diffTrees, TASK_DIFF_EXCLUDES } from "./lib/git.mjs";
 import { readJson } from "./lib/fs.mjs";
-import { autoHealJob, autoHealJobs, getSessionLastActivity } from "./lib/auto-heal.mjs";
+import { autoHealJob, autoHealJobs, getSessionLastActivity, isHealableJob } from "./lib/auto-heal.mjs";
 import { ensureOpencodeConfig, readOpencodeConfig, missingPermissions, resolveConfigPath } from "./lib/opencode-config.mjs";
-import { stateRoot } from "./lib/state.mjs";
-import { runCommand } from "./lib/process.mjs";
 import { getCapability, readAgySettings } from "./lib/agy-runner.mjs";
 import { getCapability as getCodexCapability } from "./lib/codex-runner.mjs";
-import { runWithFallback, resolveSeatDefault, resolveCommandRoute } from "./lib/fallback.mjs";
+import { resolveJobTimeoutMs, installWorkerTerminationHandlers } from "./lib/cli-process.mjs";
+import { runWithFallback, resolveSeatDefault, resolveCommandRoute, resolveFallback } from "./lib/fallback.mjs";
 import { shouldRunLoop, runReviewLoop, renderLoopOutcome } from "./lib/review-loop.mjs";
 
 const PLUGIN_ROOT = process.env.CLAUDE_PLUGIN_ROOT || path.resolve(import.meta.dirname, "..");
@@ -47,6 +46,7 @@ const handlers = {
   result: handleResult,
   "wait-and-result": handleWaitAndResult,
   cancel: handleCancel,
+  "mark-killed": handleMarkKilled,
   clear: handleClear,
   heal: handleHeal,
   doctor: handleDoctor,
@@ -156,13 +156,14 @@ async function handleReview(argv) {
 
       let activeClient;
       let activeSessionId;
+      const deadline = Date.now() + resolveJobTimeoutMs();
 
       const connectSession = async (backend) => {
         report("starting", `Connecting to ${backendLabel(backend)} server...`);
         const client = await connect({ cwd: workspace, backend });
         report("reviewing", "Creating review session...");
         const session = await client.createSession({ title: `Code Review ${job.id}` });
-        upsertJob(workspace, { id: job.id, opencodeSessionId: session.id, backend });
+        upsertJob(workspace, { id: job.id, opencodeSessionId: session.id, backend, sessionBackend: backend });
         activeClient = client;
         activeSessionId = session.id;
         return { client, session };
@@ -172,6 +173,7 @@ async function handleReview(argv) {
       const { value, handoff } = await runWithFallback({
         agent: "reviewer",
         ...route,
+        deadline,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -181,6 +183,8 @@ async function handleReview(argv) {
             agent: sel.agent,
             model: sel.model,
             effort: sel.effort,
+            write: false,
+            deadline,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
@@ -245,13 +249,14 @@ async function handleAdversarialReview(argv) {
 
       let activeClient;
       let activeSessionId;
+      const deadline = Date.now() + resolveJobTimeoutMs();
 
       const connectSession = async (backend) => {
         report("starting", `Connecting to ${backendLabel(backend)} server...`);
         const client = await connect({ cwd: workspace, backend });
         report("reviewing", "Creating adversarial review session...");
         const session = await client.createSession({ title: `Adversarial Review ${job.id}` });
-        upsertJob(workspace, { id: job.id, opencodeSessionId: session.id, backend });
+        upsertJob(workspace, { id: job.id, opencodeSessionId: session.id, backend, sessionBackend: backend });
         activeClient = client;
         activeSessionId = session.id;
         return { client, session };
@@ -261,6 +266,7 @@ async function handleAdversarialReview(argv) {
       const { value, handoff } = await runWithFallback({
         agent: "adversary",
         ...route,
+        deadline,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -270,6 +276,8 @@ async function handleAdversarialReview(argv) {
             agent: sel.agent,
             model: sel.model,
             effort: sel.effort,
+            write: false,
+            deadline,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
@@ -349,6 +357,34 @@ function concurrencyRefusal(workspace, agentName) {
   ].join("\n");
 }
 
+function stripGeminiignoreStatus(statusText) {
+  return String(statusText ?? "")
+    .split("\n")
+    .filter((line) => line.trim() && !line.trim().endsWith(" .geminiignore") && line.trim() !== "?? .geminiignore")
+    .join("\n");
+}
+
+async function checkDirtyTreeBeforeFallback(workspace, baselineTree, baselineStatus = null) {
+  if (baselineTree) {
+    const currentTree = await snapshotWorktree(workspace);
+    if (!currentTree) return null;
+    const changed = (await diffTrees(workspace, baselineTree, currentTree, "name-only", { exclude: TASK_DIFF_EXCLUDES }))
+      .split("\n")
+      .filter(Boolean);
+    if (changed.length > 0) {
+      return `working tree already modified by primary attempt (${changed.slice(0, 5).join(", ")}${changed.length > 5 ? `, +${changed.length - 5} more` : ""})`;
+    }
+    return null;
+  }
+  if (baselineStatus !== null) {
+    const currentStatus = stripGeminiignoreStatus(await getGitStatus(workspace).catch(() => ""));
+    if (currentStatus !== stripGeminiignoreStatus(baselineStatus)) {
+      return "working tree already modified by primary attempt";
+    }
+  }
+  return null;
+}
+
 /**
  * Reviewer -> coder loop for a write dispatch that has just finished.
  *
@@ -372,10 +408,15 @@ async function maybeRunReviewLoop({
   coderSessionId,
   coderRoute,
   baselineTree,
+  deadline,
   report,
   log,
 }) {
   if (!isWrite) return null;
+  if (rounds === 0) {
+    log("Review loop skipped: disabled by --review-rounds 0.");
+    return null;
+  }
   // Without a baseline the only diff available is against HEAD, which
   // counts every uncommitted change already in the tree as the task's.
   // Reviewing someone else's work is worse than not reviewing at all.
@@ -426,6 +467,7 @@ async function maybeRunReviewLoop({
       backend: reviewerBackend,
       model: reviewerSeat?.model,
       effort: reviewerSeat?.effort,
+      deadline,
       log,
       connect: async (backend) => {
         const client = await connect({ cwd: workspace, backend });
@@ -443,6 +485,8 @@ async function maybeRunReviewLoop({
           agent: sel.agent,
           model: sel.model,
           effort: sel.effort,
+          write: false,
+          deadline,
           onProgress: (line) => log(line),
         });
         const t = extractResponseText(response);
@@ -453,11 +497,16 @@ async function maybeRunReviewLoop({
     if (handoff) return { handoff };
 
     const structured = tryParseJson(value);
-    if (!structured) {
-      // An unparseable review cannot be partitioned by severity, so it cannot
-      // be fed back safely. Surface it instead of guessing at what blocks.
-      log("Review loop: reviewer returned no parseable findings; treating as advisory.");
-      return { findings: [], usedFallback, raw: value };
+    const validReview =
+      structured &&
+      typeof structured === "object" &&
+      !Array.isArray(structured) &&
+      (Array.isArray(structured.findings) || typeof structured.verdict === "string");
+    if (!validReview) {
+      // An unparseable review cannot be partitioned by severity and must never
+      // be counted as a verified-clean pass or fed to the coder as findings.
+      log("Review loop: reviewer returned unparseable output; stopping without marking clean.");
+      return { unparsed: true, usedFallback, raw: value };
     }
     return { findings: structured.findings ?? [], usedFallback, raw: value };
   };
@@ -468,6 +517,7 @@ async function maybeRunReviewLoop({
 
     const { usedFallback, handoff } = await runWithFallback({
       ...coderRoute,
+      deadline,
       log,
       attempt: async (sel) => {
         // The fix has to land in the coder's own session, which lives on
@@ -482,6 +532,8 @@ async function maybeRunReviewLoop({
           agent: sel.agent,
           model: sel.model,
           effort: sel.effort,
+          write: true,
+          deadline,
           onProgress: (line) => log(line),
         });
         const t = extractResponseText(response);
@@ -495,6 +547,7 @@ async function maybeRunReviewLoop({
     review: runReviewPass,
     fix: runFixPass,
     maxRounds: rounds > 0 ? rounds : undefined,
+    deadline,
     log,
   });
 
@@ -508,6 +561,7 @@ async function maybeRunReviewLoop({
       fixRounds: loop.fixRounds,
       openFindings: loop.findings.length,
       advisoryFindings: loop.advisory.length,
+      ...(loop.rawOutput != null ? { rawOutput: loop.rawOutput } : {}),
       completedAt: new Date().toISOString(),
     },
   });
@@ -595,18 +649,14 @@ async function handleTask(argv) {
   // A seat can pin its own default transport (coder -> agy). An explicit
   // --backend always wins; only an unpinned dispatch falls through to it.
   const seatDefault = explicitBackend === undefined ? resolveSeatDefault(agentName) : null;
-  const initialBackend = explicitBackend ?? seatDefault?.backend ?? resolveBackendName();
-  const initialModel = options.model ?? seatDefault?.model;
-  const initialEffort = options.model === undefined ? seatDefault?.effort : undefined;
-  // Keep OPENCODE_BACKEND consistent with what this dispatch actually runs
-  // on, including a seat default picked implicitly, so any later
-  // resolveBackendName() call in this process (diagnostics, a nested helper
-  // invoked without an explicit backend) agrees with it instead of reporting
-  // "opencode" for a job that is really running on agy.
-  process.env.OPENCODE_BACKEND = initialBackend;
+  let initialBackend = explicitBackend ?? seatDefault?.backend ?? resolveBackendName();
+  let initialModel = options.model ?? seatDefault?.model;
+  let initialEffort = options.model === undefined ? seatDefault?.effort : undefined;
 
   // Check for resume
   let resumeSessionId = null;
+  let resumeBackend = null;
+  let resumeWarning = null;
   if (options["resume-last"]) {
     const state = loadState(workspace);
     const sessionId = getClaudeSessionId();
@@ -616,36 +666,73 @@ async function handleTask(argv) {
       ?.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))?.[0];
 
     if (lastTask?.opencodeSessionId) {
-      resumeSessionId = lastTask.opencodeSessionId;
+      const ownerBackend = lastTask.sessionBackend ?? lastTask.backend ?? "opencode";
+      if (explicitBackend !== undefined && explicitBackend !== ownerBackend) {
+        resumeWarning = `Warning: last session ${lastTask.opencodeSessionId} belongs to ${ownerBackend}, not ${explicitBackend}; starting a fresh session.`;
+        console.error(resumeWarning);
+      } else {
+        resumeSessionId = lastTask.opencodeSessionId;
+        resumeBackend = ownerBackend;
+        if (ownerBackend !== initialBackend) {
+          initialBackend = ownerBackend;
+          if (options.model === undefined) {
+            const fb = resolveFallback(agentName);
+            if (seatDefault?.backend === ownerBackend) {
+              initialModel = seatDefault.model;
+              initialEffort = seatDefault.effort;
+            } else if (fb?.backend === ownerBackend) {
+              initialModel = fb.model;
+              initialEffort = fb.effort;
+            } else {
+              initialModel = undefined;
+              initialEffort = undefined;
+            }
+          }
+        }
+      }
     }
   }
+
+  // Keep OPENCODE_BACKEND consistent with what this dispatch actually runs
+  // on, including a seat default picked implicitly or resume backend, so any
+  // later resolveBackendName() call in this process agrees with it.
+  process.env.OPENCODE_BACKEND = initialBackend;
 
   const request = {
     taskText,
     agentName,
     isWrite,
     resumeSessionId,
+    resumeBackend,
     model: initialModel,
     backend: initialBackend,
   };
 
-  const refusal = concurrencyRefusal(workspace, agentName);
+  const enforceAdmission = CODING_AGENTS.has(String(agentName)) && MAX_CONCURRENT_CODING > 0;
+  const admit = () => {
+    const refusalMsg = concurrencyRefusal(workspace, agentName);
+    if (refusalMsg) return { refusal: refusalMsg, job: null };
+    const created = createJobRecord(workspace, "task", {
+      agent: agentName,
+      resumeSessionId,
+      ...(resumeBackend ? { sessionBackend: resumeBackend } : {}),
+      request,
+      backend: initialBackend,
+    });
+    return { refusal: null, job: created };
+  };
+  const { refusal, job } = enforceAdmission ? withAdmissionLock(workspace, admit) : admit();
   if (refusal) {
     console.error(refusal);
     process.exit(1);
   }
 
-  const job = createJobRecord(workspace, "task", {
-    agent: agentName,
-    resumeSessionId,
-    request,
-    backend: initialBackend,
-  });
-
   // Background mode: spawn a detached worker
   if (options.background) {
     const logFile = job.logFile || jobLogPath(workspace, job.id);
+    const promptFile = jobPromptPath(workspace, job.id);
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(promptFile, taskText, "utf8");
     upsertJob(workspace, {
       id: job.id,
       status: "queued",
@@ -660,11 +747,12 @@ async function handleTask(argv) {
       "task-worker",
       "--job-id", job.id,
       "--workspace", workspace,
-      "--task-text", taskText,
+      "--task-file", promptFile,
       "--agent", agentName,
     ];
     if (isWrite) workerArgs.push("--write");
     if (resumeSessionId) workerArgs.push("--resume-session", resumeSessionId);
+    if (resumeBackend) workerArgs.push("--resume-backend", resumeBackend);
     if (initialModel) workerArgs.push("--model", initialModel);
     if (initialEffort) workerArgs.push("--effort", initialEffort);
     if (reviewRounds !== undefined) {
@@ -675,12 +763,38 @@ async function handleTask(argv) {
     // disagree with what was just reported to the caller.
     workerArgs.push("--backend", initialBackend);
 
-    const child = spawnDetached("node", workerArgs, {
-      cwd: workspace,
-      logFile,
-      env: { OPENCODE_BACKEND: initialBackend },
+    let child;
+    try {
+      child = spawnDetached("node", workerArgs, {
+        cwd: workspace,
+        logFile,
+        env: { OPENCODE_BACKEND: initialBackend },
+      });
+      child.ref?.();
+      await new Promise((resolve, reject) => {
+        child.once("spawn", resolve);
+        child.once("error", reject);
+      });
+      child.unref?.();
+    } catch (err) {
+      try { fs.rmSync(promptFile, { force: true }); } catch {}
+      upsertJob(workspace, {
+        id: job.id,
+        status: "failed",
+        phase: "failed",
+        completedAt: new Date().toISOString(),
+        errorMessage: `Failed to spawn background worker: ${err.message}`,
+      });
+      console.error(`Failed to start background task: ${err.message}`);
+      process.exit(1);
+    }
+
+    const pidStartTime = getProcessStartTime(child.pid);
+    upsertJob(workspace, {
+      id: job.id,
+      pid: child.pid,
+      ...(pidStartTime ? { pidStartTime } : {}),
     });
-    upsertJob(workspace, { id: job.id, pid: child.pid });
     console.log(`OpenCode task started in background: ${job.id}`);
     console.log("Check `/opencode:status` for progress.");
     return;
@@ -693,10 +807,13 @@ async function handleTask(argv) {
 
   try {
     const result = await runTrackedJob(workspace, job, async ({ report, log }) => {
+      const deadline = Date.now() + resolveJobTimeoutMs();
       const prompt = buildTaskPrompt(taskText, { write: isWrite });
-      const baselineTree = isWrite ? await snapshotWorktree(workspace) : null;
+      const baselineTree = isWrite && reviewRounds !== 0 ? await snapshotWorktree(workspace) : null;
+      const baselineStatus = isWrite && reviewRounds === 0 ? await getGitStatus(workspace).catch(() => null) : null;
 
       report("investigating", "Sending task to OpenCode...");
+      if (resumeWarning) log(resumeWarning);
       log(`Agent: ${agentName}, Backend: ${initialBackend}, Write: ${isWrite}, Prompt: ${prompt.length} chars`);
 
       let activeClient;
@@ -706,14 +823,14 @@ async function handleTask(argv) {
         report("starting", `Connecting to ${backendLabel(backend)} server...`);
         const client = await connect({ cwd: workspace, backend });
         let session;
-        if (resumeSessionId && backend === initialBackend) {
+        if (resumeSessionId && backend === (resumeBackend ?? initialBackend)) {
           report("starting", `Resuming OpenCode session ${resumeSessionId}...`);
           session = { id: resumeSessionId };
         } else {
           report("starting", "Creating new OpenCode session...");
           session = await client.createSession({ title: `Task ${job.id}` });
         }
-        upsertJob(workspace, { id: job.id, opencodeSessionId: session.id, backend });
+        upsertJob(workspace, { id: job.id, opencodeSessionId: session.id, backend, sessionBackend: backend });
         activeClient = client;
         activeSessionId = session.id;
         return { client, session };
@@ -724,6 +841,10 @@ async function handleTask(argv) {
         model: initialModel,
         effort: initialEffort,
         backend: initialBackend,
+        deadline,
+        beforeFallback: isWrite && (baselineTree || baselineStatus !== null)
+          ? () => checkDirtyTreeBeforeFallback(workspace, baselineTree, baselineStatus)
+          : undefined,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -733,6 +854,8 @@ async function handleTask(argv) {
             agent: sel.agent,
             model: sel.model,
             effort: sel.effort,
+            write: isWrite,
+            deadline,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
@@ -770,6 +893,7 @@ async function handleTask(argv) {
         coderSessionId: activeSessionId,
         coderRoute: value.route,
         baselineTree,
+        deadline,
         report,
         log,
       });
@@ -805,17 +929,31 @@ async function handleTask(argv) {
 }
 
 async function handleTaskWorker(argv) {
+  // The CLI child is detached into its own process group, so a bare SIGTERM
+  // to this worker would orphan it. Abort tracked CLI groups, then exit.
+  installWorkerTerminationHandlers();
   const { options } = parseArgs(argv, {
-    valueOptions: ["job-id", "workspace", "task-text", "agent", "model", "effort", "resume-session", "backend", "review-rounds"],
+    valueOptions: ["job-id", "workspace", "task-text", "task-file", "agent", "model", "effort", "resume-session", "resume-backend", "backend", "review-rounds"],
     booleanOptions: ["write"],
   });
 
   const workspace = options.workspace;
   const jobId = options["job-id"];
-  const taskText = options["task-text"];
+  const taskFile = options["task-file"];
+  let taskText = options["task-text"];
+  if (!taskText && typeof taskFile === "string" && taskFile) {
+    try {
+      taskText = fs.readFileSync(taskFile, "utf8");
+    } finally {
+      if (workspace && taskFile.startsWith(stateRoot(workspace))) {
+        try { fs.rmSync(taskFile, { force: true }); } catch {}
+      }
+    }
+  }
   const agentName = options.agent ?? "build";
   const isWrite = !!options.write;
   const resumeSessionId = options["resume-session"];
+  const resumeBackend = options["resume-backend"];
   const reviewRounds =
     options["review-rounds"] !== undefined ? Number(options["review-rounds"]) : undefined;
 
@@ -836,8 +974,10 @@ async function handleTaskWorker(argv) {
 
   try {
     await runTrackedJob(workspace, { id: jobId, backend: initialBackend }, async ({ report, log }) => {
+      const deadline = Date.now() + resolveJobTimeoutMs();
       const prompt = buildTaskPrompt(taskText, { write: isWrite });
-      const baselineTree = isWrite ? await snapshotWorktree(workspace) : null;
+      const baselineTree = isWrite && reviewRounds !== 0 ? await snapshotWorktree(workspace) : null;
+      const baselineStatus = isWrite && reviewRounds === 0 ? await getGitStatus(workspace).catch(() => null) : null;
       report("investigating", "Running task...");
 
       let activeClient;
@@ -847,14 +987,14 @@ async function handleTaskWorker(argv) {
         report("starting", `Background worker connecting to ${backendLabel(backend)}...`);
         const client = await connect({ cwd: workspace, backend });
         let session;
-        if (resumeSessionId && backend === initialBackend) {
+        if (resumeSessionId && backend === (resumeBackend ?? initialBackend)) {
           session = { id: resumeSessionId };
           report("starting", `Resuming session ${resumeSessionId}...`);
         } else {
           session = await client.createSession({ title: `Task ${jobId}` });
           report("starting", `Created session ${session.id}`);
         }
-        upsertJob(workspace, { id: jobId, opencodeSessionId: session.id, backend });
+        upsertJob(workspace, { id: jobId, opencodeSessionId: session.id, backend, sessionBackend: backend });
         activeClient = client;
         activeSessionId = session.id;
         return { client, session };
@@ -865,6 +1005,10 @@ async function handleTaskWorker(argv) {
         model: options.model,
         effort: options.effort,
         backend: initialBackend,
+        deadline,
+        beforeFallback: isWrite && (baselineTree || baselineStatus !== null)
+          ? () => checkDirtyTreeBeforeFallback(workspace, baselineTree, baselineStatus)
+          : undefined,
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
@@ -874,6 +1018,8 @@ async function handleTaskWorker(argv) {
             agent: sel.agent,
             model: sel.model,
             effort: sel.effort,
+            write: isWrite,
+            deadline,
             onProgress: (line) => log(line),
           });
           // Agy backend: learn the real conversation_id (createSession is a
@@ -910,6 +1056,7 @@ async function handleTaskWorker(argv) {
         coderSessionId: activeSessionId,
         coderRoute: value.route,
         baselineTree,
+        deadline,
         report,
         log,
       });
@@ -935,8 +1082,7 @@ async function handleTaskResumeCandidate(argv) {
   // Heal first so "latest completed" reflects session reality, not a stale
   // "running" flag from a dead worker.
   const healable = (state.jobs ?? []).filter(
-    (j) => j.type === "task" && j.opencodeSessionId &&
-      ["starting", "investigating", "running", "finalizing"].includes(j.status),
+    (j) => j.type === "task" && isHealableJob(j),
   );
   if (healable.length > 0) {
     await autoHealJobs(workspace, healable);
@@ -953,6 +1099,7 @@ async function handleTaskResumeCandidate(argv) {
     available: !!lastTask,
     jobId: lastTask?.id ?? null,
     opencodeSessionId: lastTask?.opencodeSessionId ?? null,
+    backend: lastTask ? (lastTask.sessionBackend ?? lastTask.backend ?? "opencode") : null,
   };
 
   if (options.json) {
@@ -976,10 +1123,7 @@ async function handleStatus(argv) {
   const sessionId = getClaudeSessionId();
   // Auto-heal stuck jobs before building the snapshot so `status` never lies
   // about completion. Safe on ECONNREFUSED (probe returns reachable:false).
-  const healable = (state.jobs ?? []).filter(
-    (j) => j.opencodeSessionId &&
-      ["starting", "investigating", "running", "finalizing"].includes(j.status),
-  );
+  const healable = (state.jobs ?? []).filter((j) => isHealableJob(j));
   if (healable.length > 0) {
     await autoHealJobs(workspace, healable);
     state = loadState(workspace);
@@ -1066,10 +1210,7 @@ async function handleResult(argv) {
   // Auto-heal before resolving so that if the caller asks for the latest
   // result, we don't return "no finished job" while a silently-completed
   // session is waiting to be reconciled.
-  const healable = (state.jobs ?? []).filter(
-    (j) => j.opencodeSessionId &&
-      ["starting", "investigating", "running", "finalizing"].includes(j.status),
-  );
+  const healable = (state.jobs ?? []).filter((j) => isHealableJob(j));
   if (healable.length > 0) {
     await autoHealJobs(workspace, healable);
     state = loadState(workspace);
@@ -1235,24 +1376,45 @@ async function handleCancel(argv) {
     }
   }
 
-  // Kill the process if we have a PID
+  // Kill the process if we have a PID and verified identity
   if (job.pid) {
-    try {
-      process.kill(job.pid, "SIGTERM");
-    } catch {
-      // Process may already be gone
+    const identity = verifyProcessIdentity(job.pid, job);
+    if (!identity.match && identity.alive) {
+      upsertJob(workspace, {
+        id: job.id,
+        status: "failed",
+        completedAt: new Date().toISOString(),
+        errorMessage: `Canceled by user (stale PID ${job.pid}: ${identity.reason}; process not signaled)`,
+      });
+      console.log(`Marked stale job ${job.id} as failed without signaling PID ${job.pid}: ${identity.reason}`);
+      return;
     }
-    // CLI backends (agy, codex): the worker's child is the CLI process itself
-    // (no server-side session to abort). The worker was spawned detached so
-    // it leads its own process group — signal the group so the CLI child
-    // dies with it instead of running orphaned. Guarded to CLI jobs only so
-    // opencode cancel behaviour is unchanged.
-    if (isCliBackend(job.backend ?? "opencode")) {
+    if (identity.match) {
+      // Snapshot the descendant tree BEFORE signalling the worker: once it
+      // dies its children reparent to init and can no longer be found. The
+      // CLI runs detached in its own process group, so a worker that dies
+      // without running its SIGTERM handler would otherwise orphan it.
+      // CLI jobs only: an opencode-backend worker may have started the shared
+      // opencode server as a child, which must survive a cancel.
+      const tree = isCliBackend(job.backend ?? "opencode") ? collectDescendants(job.pid) : [];
       try {
-        process.kill(-job.pid, "SIGTERM");
+        process.kill(job.pid, "SIGTERM");
       } catch {
-        // Not a group leader (e.g. foreground job) or already gone
+        // Process may already be gone
       }
+      // CLI backends (agy, codex): the worker's child is the CLI process itself
+      // (no server-side session to abort). The worker was spawned detached so
+      // it leads its own process group — signal the group so the CLI child
+      // dies with it instead of running orphaned. Guarded to CLI jobs only so
+      // opencode cancel behaviour is unchanged.
+      if (isCliBackend(job.backend ?? "opencode")) {
+        try {
+          process.kill(-job.pid, "SIGTERM");
+        } catch {
+          // Not a group leader (e.g. foreground job) or already gone
+        }
+      }
+      await terminateProcessTree(tree);
     }
   }
 
@@ -1264,6 +1426,75 @@ async function handleCancel(argv) {
   });
 
   console.log(`Canceled job: ${job.id}`);
+}
+
+// ------------------------------------------------------------------
+// Mark killed
+// ------------------------------------------------------------------
+
+const TERMINAL_JOB_STATUSES = new Set(["completed", "failed", "cancelled", "canceled"]);
+
+/**
+ * Record that an external actor (the oco TUI) killed a job's process tree.
+ * Sets the job to failed under the normal state lock, but only when it is
+ * still non-terminal. Does not signal anything.
+ */
+async function handleMarkKilled(argv) {
+  const { options, positional } = parseArgs(argv ?? [], {
+    valueOptions: ["workspace"],
+    booleanOptions: ["json", "help"],
+  });
+
+  if (options.help) {
+    console.log("Usage: opencode-companion.mjs mark-killed <job-id> [--workspace <path>] [--json]");
+    return;
+  }
+
+  const ref = positional[0];
+  if (!ref) {
+    console.error("mark-killed requires a job id.");
+    process.exit(1);
+  }
+
+  const workspace = await resolveWorkspaceOption(options.workspace);
+  const { job, ambiguous } = matchJobReference(loadState(workspace).jobs ?? [], ref);
+  if (ambiguous) {
+    console.error(`Ambiguous job reference "${ref}". Please provide a more specific ID prefix.`);
+    process.exit(1);
+  }
+  if (!job) {
+    console.error(`Job not found: ${ref}`);
+    process.exit(1);
+  }
+
+  let marked = false;
+  let finalStatus = job.status;
+  const now = new Date().toISOString();
+  updateState(workspace, (state) => {
+    // Re-evaluated on every mutator run (the lock protocol may retry it).
+    marked = false;
+    const current = (state.jobs ?? []).find((j) => j.id === job.id);
+    if (!current) return;
+    finalStatus = current.status;
+    if (TERMINAL_JOB_STATUSES.has(String(current.status).toLowerCase())) return;
+    Object.assign(current, {
+      status: "failed",
+      phase: "failed",
+      errorMessage: "Killed from oco",
+      completedAt: now,
+      updatedAt: now,
+    });
+    finalStatus = "failed";
+    marked = true;
+  });
+
+  if (options.json) {
+    console.log(JSON.stringify({ jobId: job.id, marked, status: finalStatus }));
+  } else if (marked) {
+    console.log(`Marked job ${job.id} as killed.`);
+  } else {
+    console.log(`Job ${job.id} is already ${finalStatus}; no change.`);
+  }
 }
 
 // ------------------------------------------------------------------
@@ -1358,15 +1589,13 @@ async function handleClear(argv) {
     for (const id of clearedIds) {
       const logFile = jobLogPath(workspace, id);
       const dataFile = jobDataPath(workspace, id);
-      try {
-        fs.rmSync(logFile, { force: true });
-      } catch {
-        // Missing file is not an error
-      }
-      try {
-        fs.rmSync(dataFile, { force: true });
-      } catch {
-        // Missing file is not an error
+      const promptFile = jobPromptPath(workspace, id);
+      for (const file of [logFile, dataFile, promptFile]) {
+        try {
+          fs.rmSync(file, { force: true });
+        } catch {
+          // Missing file is not an error
+        }
       }
     }
   }
@@ -1405,10 +1634,7 @@ async function handleHeal(argv) {
     jobs = jobs.filter((j) => !j.sessionId || j.sessionId === sessionId);
   }
 
-  const healable = jobs.filter(
-    (j) => j.opencodeSessionId &&
-      ["starting", "investigating", "running", "finalizing"].includes(j.status),
-  );
+  const healable = jobs.filter((j) => isHealableJob(j));
 
   const { actions } = await autoHealJobs(workspace, healable, { dryRun });
 
@@ -1516,10 +1742,7 @@ async function handleDoctor(argv) {
   const state = loadState(workspace);
   const sessionId = getClaudeSessionId();
   const jobs = (state.jobs ?? []).filter((j) => !sessionId || j.sessionId === sessionId);
-  const healable = jobs.filter(
-    (j) => j.opencodeSessionId &&
-      ["starting", "investigating", "running", "finalizing"].includes(j.status),
-  );
+  const healable = jobs.filter((j) => isHealableJob(j));
   if (healable.length === 0) {
     push("stuck-jobs", "PASS", "none", null);
   } else if (fix) {
@@ -1708,6 +1931,7 @@ async function handleConfig(argv) {
     ["CODEX_MAX_IDLE_EXTENSIONS", "(OPENCODE_MAX_IDLE_EXTENSIONS)", "codex idle watchdog extensions when child running"],
     ["OPENCODE_REQUEST_TIMEOUT_MS", "1800000", "Per-HTTP-request abort timeout"],
     ["OPENCODE_PROMPT_TIMEOUT_MS",  "14400000", "sendPrompt absolute cap (race against server 5min body-close)"],
+    ["OPENCODE_JOB_TIMEOUT_MS",     "(max per-backend cap)", "Whole-job deadline spanning fallback and review rounds"],
     ["OPENCODE_IDLE_TIMEOUT_MS",    "900000", "Session idle watchdog (no activity → abort)"],
     ["OPENCODE_PGREP_MISS_THRESHOLD","3", "Consecutive pgrep-misses before declaring bash tool stuck"],
     ["OPENCODE_COMPLETION_POLL_MS", "5000", "Watcher poll interval during sendPrompt"],

@@ -157,15 +157,13 @@ function isStateLockStale(lockPath, now = Date.now()) {
 }
 
 /**
- * Acquire the exclusive lock for a workspace's state file.
- * @param {string} workspacePath
- * @returns {{ lockPath: string, nonce: string }} handle for releaseStateLock
+ * Acquire an exclusive lock file with bounded wait and stale-lock recovery.
+ * @param {string} lockPath
+ * @param {string} label
+ * @returns {{ lockPath: string, nonce: string }} handle for releaseLockFile
  * @throws {Error} if the lock cannot be acquired within STATE_LOCK_TIMEOUT_MS
  */
-export function acquireStateLock(workspacePath) {
-  const root = stateRoot(workspacePath);
-  ensureDir(root);
-  const lockPath = stateFile(root) + STATE_LOCK_SUFFIX;
+function acquireLockFile(lockPath, label) {
   // Random per-acquisition nonce paired with the pid: pid alone is unsafe
   // because pids are reused, so ownership is proven by this nonce.
   const nonce = `${process.pid}:${crypto.randomBytes(8).toString("hex")}`;
@@ -199,7 +197,7 @@ export function acquireStateLock(workspacePath) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
           throw new Error(
-            `Timed out acquiring state lock for workspace ${workspacePath} after ${STATE_LOCK_TIMEOUT_MS}ms`
+            `Timed out acquiring lock for ${label} after ${STATE_LOCK_TIMEOUT_MS}ms`
           );
         }
         // Small jitter to keep a burst of contenders from waking in lockstep.
@@ -209,11 +207,24 @@ export function acquireStateLock(workspacePath) {
       }
       if (Date.now() >= deadline) {
         throw new Error(
-          `Timed out acquiring state lock for workspace ${workspacePath} after ${STATE_LOCK_TIMEOUT_MS}ms`
+          `Timed out acquiring lock for ${label} after ${STATE_LOCK_TIMEOUT_MS}ms`
         );
       }
     }
   }
+}
+
+/**
+ * Acquire the exclusive lock for a workspace's state file.
+ * @param {string} workspacePath
+ * @returns {{ lockPath: string, nonce: string }} handle for releaseStateLock
+ * @throws {Error} if the lock cannot be acquired within STATE_LOCK_TIMEOUT_MS
+ */
+export function acquireStateLock(workspacePath) {
+  const root = stateRoot(workspacePath);
+  ensureDir(root);
+  const lockPath = stateFile(root) + STATE_LOCK_SUFFIX;
+  return acquireLockFile(lockPath, `workspace ${workspacePath}`);
 }
 
 /**
@@ -233,12 +244,12 @@ function lockStillOurs(handle) {
 }
 
 /**
- * Release a lock previously acquired by acquireStateLock. Only removes the
+ * Release a lock previously acquired by acquireLockFile. Only removes the
  * file if it still carries our nonce: if our lock went stale and another
  * process broke it and acquired its own, we must not delete theirs.
  * @param {{ lockPath: string, nonce: string }|null|undefined} handle
  */
-export function releaseStateLock(handle) {
+function releaseLockFile(handle) {
   if (!handle?.lockPath || !handle?.nonce) return;
   try {
     const raw = fs.readFileSync(handle.lockPath, "utf8");
@@ -253,6 +264,43 @@ export function releaseStateLock(handle) {
   } catch {
     // ENOENT (broken/stolen by a racing breaker, or already released) and
     // unlink races are all best-effort outcomes; nothing left to do.
+  }
+}
+
+/**
+ * Release a lock previously acquired by acquireStateLock.
+ * @param {{ lockPath: string, nonce: string }|null|undefined} handle
+ */
+export function releaseStateLock(handle) {
+  releaseLockFile(handle);
+}
+
+/**
+ * Path to the machine-wide concurrency admission lock in the shared state root.
+ * @param {string} workspacePath
+ * @returns {string}
+ */
+export function admissionLockPath(workspacePath) {
+  return path.join(path.dirname(stateRoot(workspacePath)), "admission.lock");
+}
+
+/**
+ * Run `fn` under the machine-wide concurrency admission lock so counting
+ * active jobs and inserting a new pending record happen atomically across
+ * processes and workspaces.
+ * @template T
+ * @param {string} workspacePath
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function withAdmissionLock(workspacePath, fn) {
+  const lockPath = admissionLockPath(workspacePath);
+  ensureDir(path.dirname(lockPath));
+  const handle = acquireLockFile(lockPath, `admission root ${path.dirname(lockPath)}`);
+  try {
+    return fn();
+  } finally {
+    releaseLockFile(handle);
   }
 }
 
@@ -355,13 +403,15 @@ export function hasWorkspaceState(workspacePath) {
  * Save the state for a workspace, stamping workspacePath onto state.
  * @param {string} workspacePath
  * @param {object} state
+ * @param {{ beforeRename?: () => boolean }} [opts]
+ * @returns {boolean}
  */
-export function saveState(workspacePath, state) {
+export function saveState(workspacePath, state, opts = {}) {
   const root = stateRoot(workspacePath);
   if (workspacePath) {
     state.workspacePath = workspacePath;
   }
-  writeJson(stateFile(root), state);
+  return writeJson(stateFile(root), state, opts);
 }
 
 /**
@@ -391,14 +441,19 @@ export function updateState(workspacePath, mutator) {
       const state = loadState(workspacePath);
       mutator(state);
       if (lockStillOurs(handle)) {
-        saveState(workspacePath, state);
-        releaseStateLock(handle);
-        handle = null;
-        return state;
+        const committed = saveState(workspacePath, state, {
+          beforeRename: () => lockStillOurs(handle),
+        });
+        if (committed) {
+          releaseStateLock(handle);
+          handle = null;
+          return state;
+        }
       }
-      // Stolen (or vanished) mid-update: our snapshot predates a concurrent
-      // commit, so writing it would reintroduce the lost-record race.
+      // Stolen (or vanished) mid-update or before rename: our snapshot predates
+      // a concurrent commit, so writing it would reintroduce the lost-record race.
       releaseStateLock(handle);
+      handle = null;
       if (attempt >= STATE_LOCK_MAX_RMW_ATTEMPTS) {
         throw new Error(
           `Lost state lock for workspace ${workspacePath} mid-update ${attempt} time(s); refusing to overwrite a concurrent commit`
@@ -524,4 +579,14 @@ export function jobLogPath(workspacePath, jobId) {
  */
 export function jobDataPath(workspacePath, jobId) {
   return path.join(stateRoot(workspacePath), "jobs", `${jobId}.json`);
+}
+
+/**
+ * Get the path for a background job's prompt file.
+ * @param {string} workspacePath
+ * @param {string} jobId
+ * @returns {string}
+ */
+export function jobPromptPath(workspacePath, jobId) {
+  return path.join(stateRoot(workspacePath), "jobs", `${jobId}.prompt.txt`);
 }

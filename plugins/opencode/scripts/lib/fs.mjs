@@ -26,14 +26,28 @@ export function readJson(filePath) {
 
 /**
  * Write a JSON file atomically (write to tmp then rename).
+ * When `opts.beforeRename` returns false, the tmp file is removed and the
+ * rename is aborted, returning false.
  * @param {string} filePath
  * @param {any} data
+ * @param {{ beforeRename?: () => boolean }} [opts]
+ * @returns {boolean}
  */
-export function writeJson(filePath, data) {
+export function writeJson(filePath, data, opts = {}) {
   ensureDir(path.dirname(filePath));
   const tmp = `${filePath}.tmp.${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, filePath);
+  try {
+    if (typeof opts.beforeRename === "function" && !opts.beforeRename()) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      return false;
+    }
+    fs.renameSync(tmp, filePath);
+    return true;
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
 }
 
 /**

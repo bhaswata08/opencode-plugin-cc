@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { ensureDir } from "./fs.mjs";
-import { upsertJob, jobDataPath } from "./state.mjs";
+import { upsertJob, jobDataPath, jobLogPath } from "./state.mjs";
 import { isCliBackend } from "./backend.mjs";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:4096";
@@ -203,6 +203,20 @@ function toEpochMs(v) {
   return Number.isFinite(t) ? t : 0;
 }
 
+export const HEALABLE_STATUSES = new Set(["starting", "investigating", "running", "finalizing"]);
+
+/**
+ * True when a job is in a non-terminal status eligible for auto-heal.
+ * CLI-backed jobs (agy, codex) are healable even without an opencodeSessionId
+ * because their liveness is determined from worker PID and log staleness.
+ * @param {object|null|undefined} job
+ * @returns {boolean}
+ */
+export function isHealableJob(job) {
+  if (!job || !HEALABLE_STATUSES.has(job.status)) return false;
+  return Boolean(job.opencodeSessionId || isCliBackend(job.backend ?? "opencode"));
+}
+
 /**
  * Attempt to auto-heal a single job. Mutates persistent state via upsertJob
  * on transitions. Returns the up-to-date job record (healed or not).
@@ -216,21 +230,23 @@ function toEpochMs(v) {
 export async function autoHealJob(workspace, job, opts = {}) {
   const baseUrl = opts.baseUrl ?? DEFAULT_BASE_URL;
   const dryRun = !!opts.dryRun;
-  const HEALABLE = new Set(["starting", "investigating", "running", "finalizing"]);
 
-  if (!job || !job.opencodeSessionId) {
-    return { job, action: "skip", reason: "no opencodeSessionId" };
+  if (!job) {
+    return { job, action: "skip", reason: "no job" };
   }
-  if (!HEALABLE.has(job.status)) {
+  if (!HEALABLE_STATUSES.has(job.status)) {
     return { job, action: "skip", reason: `status=${job.status} not healable` };
   }
 
   // CLI backends (agy, codex): there is no server session to probe, so
-  // reconcile from worker liveness alone. A live worker means the CLI child
-  // may still be running; a dead worker with no terminal state means the
-  // result is unrecoverable.
+  // reconcile from worker liveness and log staleness alone — even when
+  // opencodeSessionId is null (e.g. worker died on its first prompt).
   if (isCliBackend(job.backend ?? "opencode")) {
     return autoHealAgyJob(workspace, job, opts);
+  }
+
+  if (!job.opencodeSessionId) {
+    return { job, action: "skip", reason: "no opencodeSessionId" };
   }
 
   const startedAtMs =
@@ -376,7 +392,17 @@ export async function autoHealAgyJob(workspace, job, opts = {}) {
     return { job, action: "skip", reason: "worker still alive" };
   }
   const updatedMs = toEpochMs(job.updatedAt);
-  const idleMs = updatedMs ? Date.now() - updatedMs : Infinity;
+  let logMtimeMs = 0;
+  const logFile = job.logFile || (job.id ? jobLogPath(workspace, job.id) : null);
+  if (logFile) {
+    try {
+      logMtimeMs = fs.statSync(logFile).mtimeMs;
+    } catch {
+      // No log yet or unreadable
+    }
+  }
+  const lastTouchedMs = Math.max(updatedMs, logMtimeMs);
+  const idleMs = lastTouchedMs ? Date.now() - lastTouchedMs : Infinity;
   if (idleMs < STALE_IDLE_MS) {
     return { job, action: "skip", reason: `idle ${Math.floor(idleMs / 1000)}s < ${STALE_IDLE_MS / 1000}s threshold` };
   }

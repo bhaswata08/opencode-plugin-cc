@@ -1,5 +1,11 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createTmpDir, cleanupTmpDir } from "./helpers.mjs";
+import { loadState } from "../plugins/opencode/scripts/lib/state.mjs";
 import {
   MAX_FIX_ROUNDS,
   BLOCKING_SEVERITIES,
@@ -9,6 +15,9 @@ import {
   renderLoopOutcome,
   recentLoopVerdict,
 } from "../plugins/opencode/scripts/lib/review-loop.mjs";
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const COMPANION_SCRIPT = path.join(TESTS_DIR, "..", "plugins", "opencode", "scripts", "opencode-companion.mjs");
 
 // ------------------------------------------------------------------
 // Trigger policy
@@ -325,6 +334,49 @@ describe("runReviewLoop", () => {
   test("the cap is two fix rounds", () => {
     assert.equal(MAX_FIX_ROUNDS, 2);
   });
+
+  test("unparseable reviewer output records 'unparsed' with rawOutput, never 'clean', and never calls fix", async () => {
+    let fixes = 0;
+    const got = await runReviewLoop({
+      review: async () => ({ unparsed: true, raw: "Looks mostly fine but check auth." }),
+      fix: async () => {
+        fixes++;
+        return {};
+      },
+    });
+    assert.equal(got.status, "unparsed");
+    assert.equal(got.rawOutput, "Looks mostly fine but check auth.");
+    assert.equal(fixes, 0);
+  });
+
+  test("unparseable verify pass records 'unparsed' while preserving round 1 findings", async () => {
+    const got = await runReviewLoop({
+      review: async ({ round }) =>
+        round === 1
+          ? { findings: [blockingFinding("bug-1")] }
+          : { unparsed: true, raw: "Not JSON on verify" },
+      fix: async () => ({}),
+    });
+    assert.equal(got.status, "unparsed");
+    assert.equal(got.fixRounds, 1);
+    assert.equal(got.rawOutput, "Not JSON on verify");
+    assert.deepEqual(got.findings.map((f) => f.title), ["bug-1"]);
+  });
+
+  test("halts when whole-job deadline is already exceeded", async () => {
+    let reviews = 0;
+    const got = await runReviewLoop({
+      deadline: Date.now() - 10,
+      review: async () => {
+        reviews++;
+        return { findings: [] };
+      },
+      fix: async () => ({}),
+    });
+    assert.equal(got.status, "halted");
+    assert.match(got.reason, /deadline/i);
+    assert.equal(reviews, 0);
+  });
 });
 
 describe("renderLoopOutcome", () => {
@@ -379,6 +431,20 @@ describe("renderLoopOutcome", () => {
     assert.match(out, /rename this/);
     assert.match(out, /advisory/i);
   });
+
+  test("an unparsed loop never claims clean and surfaces rawOutput", () => {
+    const out = renderLoopOutcome({
+      status: "unparsed",
+      reason: "reviewer output was not parseable JSON",
+      fixRounds: 0,
+      findings: [],
+      advisory: [],
+      rawOutput: "Here is my prose review.",
+    });
+    assert.match(out, /unparsed/i);
+    assert.match(out, /Here is my prose review\./);
+    assert.doesNotMatch(out, /clean/i);
+  });
 });
 
 describe("recentLoopVerdict", () => {
@@ -416,5 +482,98 @@ describe("recentLoopVerdict", () => {
       recentLoopVerdict([{ type: "task", reviewLoop: { status: "clean" } }], now),
       null,
     );
+  });
+
+  test("an unparsed loop verdict is ignored so it never counts as verified-clean", () => {
+    assert.equal(
+      recentLoopVerdict([at("2026-01-01T11:59:30Z", { status: "unparsed" })], now),
+      null,
+    );
+  });
+
+  test("handler-level: unparseable reviewer prose in companion task records unparsed and does not trigger fix", () => {
+    const tmpDir = createTmpDir("review-unparsed");
+    try {
+      const workDir = path.join(tmpDir, "work");
+      const dataDir = path.join(tmpDir, "opencode-companion-data");
+      const homeDir = path.join(tmpDir, "home");
+      const binDir = path.join(tmpDir, "bin");
+      fs.mkdirSync(workDir, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(path.join(homeDir, ".gemini", "antigravity-cli"), { recursive: true });
+      fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+      fs.mkdirSync(binDir, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+        "tok",
+      );
+      fs.writeFileSync(
+        path.join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+        JSON.stringify({ permissions: { allow: ["command(ls)"], deny: ["command(sudo)"] } }),
+      );
+      fs.writeFileSync(path.join(homeDir, ".codex", "auth.json"), '{"tokens":{}}');
+
+      execFileSync("git", ["init"], { cwd: workDir });
+      execFileSync("git", ["config", "user.email", "t@t"], { cwd: workDir });
+      execFileSync("git", ["config", "user.name", "t"], { cwd: workDir });
+      fs.writeFileSync(path.join(workDir, "app.js"), "console.log(1);\n");
+      execFileSync("git", ["add", "."], { cwd: workDir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: workDir });
+
+      const agyCountFile = path.join(tmpDir, "agy-calls.txt");
+      const fakeAgy = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "9.9.9"; exit 0; fi
+echo "call" >> "${agyCountFile}"
+printf 'const x = 1;\\n' > "${workDir}/app.js"
+echo '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"CODER-DONE"}}'
+`;
+      const fakeCodex = `#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "codex-cli 0.172.0"; exit 0; fi
+echo '{"type":"thread.started","thread_id":"t-rev-1"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Prose review: looks good overall!"}}'
+echo '{"type":"turn.completed"}'
+`;
+      fs.writeFileSync(path.join(binDir, "agy"), fakeAgy, { mode: 0o755 });
+      fs.writeFileSync(path.join(binDir, "codex"), fakeCodex, { mode: 0o755 });
+
+      const stdout = execFileSync(
+        process.execPath,
+        [COMPANION_SCRIPT, "task", "--write", "--agent", "coder", "--review-rounds", "1", "update app"],
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            HOME: homeDir,
+            CODEX_HOME: path.join(homeDir, ".codex"),
+            AGY_BINARY: path.join(binDir, "agy"),
+            CODEX_BINARY: path.join(binDir, "codex"),
+            CLAUDE_PLUGIN_DATA: dataDir,
+            OPENCODE_COMPANION_DATA: dataDir,
+            OPENCODE_BACKEND: undefined,
+          },
+          encoding: "utf8",
+        },
+      );
+
+      assert.match(stdout, /Review loop: unparsed reviewer output/);
+      assert.match(stdout, /Prose review: looks good overall!/);
+      assert.doesNotMatch(stdout, /Review loop: clean/);
+      assert.equal(fs.readFileSync(agyCountFile, "utf8").trim().split("\n").length, 1, "fix round must not run on unparsed review");
+
+      const prevData = process.env.OPENCODE_COMPANION_DATA;
+      process.env.OPENCODE_COMPANION_DATA = dataDir;
+      try {
+        const job = loadState(workDir).jobs[0];
+        assert.equal(job.reviewLoop.status, "unparsed");
+        assert.equal(job.reviewLoop.rawOutput, "Prose review: looks good overall!");
+      } finally {
+        if (prevData === undefined) delete process.env.OPENCODE_COMPANION_DATA;
+        else process.env.OPENCODE_COMPANION_DATA = prevData;
+      }
+    } finally {
+      cleanupTmpDir(tmpDir);
+    }
   });
 });

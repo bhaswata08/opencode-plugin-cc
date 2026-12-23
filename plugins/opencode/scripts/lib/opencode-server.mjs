@@ -16,6 +16,7 @@ export { probeSessionTerminal } from "./auto-heal.mjs";
 import { ensureOpencodeConfig } from "./opencode-config.mjs";
 import { classifyError } from "./errors.mjs";
 import { createProgressEmitter } from "./progress.mjs";
+import { remainingFromDeadline } from "./cli-process.mjs";
 
 const IS_WINDOWS = process.platform === "win32";
 const DEFAULT_PORT = 4096;
@@ -498,8 +499,14 @@ export function createClient(baseUrl, opts = {}) {
       if (opts.model) body.model = parseModelString(opts.model);
       if (opts.system) body.system = opts.system;
 
+      const promptCap = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : PROMPT_TIMEOUT_MS;
+      const { timeoutMs: promptTimeoutMs, expired } = remainingFromDeadline(opts.deadline, promptCap);
+      if (expired) {
+        throw new Error("OpenCode run skipped: whole-job deadline exceeded");
+      }
+
       const ac = new AbortController();
-      const timeoutId = setTimeout(() => ac.abort(new Error("prompt timeout")), PROMPT_TIMEOUT_MS);
+      const timeoutId = setTimeout(() => ac.abort(new Error("prompt timeout")), promptTimeoutMs);
       const startedAt = Date.now();
       // Progress reporting: the poll loop below already walks every message's
       // parts each cycle, so forward tool/patch activity to the caller's
@@ -766,7 +773,7 @@ export function createClient(baseUrl, opts = {}) {
           throw classifyError(first.err, {
             baseUrl,
             startedAt,
-            timeoutMs: PROMPT_TIMEOUT_MS,
+            timeoutMs: promptTimeoutMs,
             op: "sendPrompt",
           });
         }
@@ -791,7 +798,7 @@ export function createClient(baseUrl, opts = {}) {
         throw classifyError(rawErr, {
           baseUrl,
           startedAt,
-          timeoutMs: PROMPT_TIMEOUT_MS,
+          timeoutMs: promptTimeoutMs,
           op: "sendPrompt",
         });
       } finally {
