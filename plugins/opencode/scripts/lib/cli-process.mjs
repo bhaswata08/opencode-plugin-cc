@@ -70,6 +70,30 @@ export function spawnCli(bin, args, opts = {}) {
 }
 
 /**
+ * Largest prompt passed as one argv element. Linux caps a single argument at
+ * 128 KiB (MAX_ARG_STRLEN), whatever ARG_MAX says, and spawn fails with E2BIG
+ * past it. Anything bigger goes over stdin.
+ */
+export const ARGV_PROMPT_MAX_BYTES = 120_000;
+
+/** @param {string} promptText */
+export function promptNeedsStdin(promptText) {
+  return Buffer.byteLength(promptText, "utf8") > ARGV_PROMPT_MAX_BYTES;
+}
+
+/**
+ * Write the prompt to a child's stdin and close it. A CLI that exits before
+ * reading everything (quota, bad flag) raises EPIPE here; its own output and
+ * exit code already report the failure, so the pipe error is dropped.
+ * @param {import("node:child_process").ChildProcess} proc
+ * @param {string} promptText
+ */
+export function writePromptToStdin(proc, promptText) {
+  proc.stdin.on("error", () => {});
+  proc.stdin.end(promptText);
+}
+
+/**
  * Resolve the whole-job deadline budget in milliseconds.
  * Honors OPENCODE_JOB_TIMEOUT_MS if set; otherwise takes the max of any
  * configured per-backend caps, defaulting to 14,400,000ms (4h).

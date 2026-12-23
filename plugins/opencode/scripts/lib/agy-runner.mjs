@@ -24,6 +24,9 @@
 //   - `--model` and `--output-format` MUST precede `-p`/`--print`: the print
 //     flag swallows the next token as its prompt value (hard error since
 //     1.1.18). buildPrintArgs() always appends --print last.
+//   - Without --print, agy reads the prompt from piped stdin and still runs
+//     headless, new or resumed (verified on 1.5.29). Used for prompts too big
+//     for argv. See AGY_MAX_PROMPT_BYTES for the ceiling.
 //   - `agy models` prints `<id>\t<Name>` lines on stdout (progress spinner
 //     on stderr). `agy agents` returns empty (treated as unsupported).
 //   - Sessions persist as sqlite at
@@ -78,6 +81,8 @@ import {
   resolveMaxIdleExtensions,
   remainingFromDeadline,
   spawnCli,
+  promptNeedsStdin,
+  writePromptToStdin,
   tailLines,
   countChildren,
   killWithEscalation,
@@ -360,8 +365,17 @@ export function msToGoDuration(ms) {
 }
 
 /**
+ * Largest prompt agy gets. agy cuts user input at about 191.5 KB before it
+ * reaches the model and reports nothing (measured on 1.5.29). A review would
+ * silently cover part of the diff, and the tool policy at the end of the
+ * prompt would be lost, so sendPrompt refuses instead.
+ */
+export const AGY_MAX_PROMPT_BYTES = 190_000;
+
+/**
  * Build argv for `agy --print`. --print is ALWAYS last because it swallows
- * the next token as its prompt value.
+ * the next token as its prompt value. A prompt too big for argv leaves --print
+ * out; the caller writes it to stdin.
  * @param {string} promptText - full prompt (policy already applied by caller)
  * @param {object} [opts]
  * @param {string} [opts.model]
@@ -404,7 +418,7 @@ export function buildPrintArgs(promptText, opts = {}) {
   if (opts.conversationId) args.push("--conversation", opts.conversationId);
   if (opts.jsonSchema) args.push("--json-schema", opts.jsonSchema);
   // --print last: it swallows the next token as the prompt.
-  args.push("--print", promptText);
+  if (!promptNeedsStdin(promptText)) args.push("--print", promptText);
   return args;
 }
 
@@ -931,6 +945,13 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
         agent: promptOpts.agent,
         directory,
       });
+      const promptBytes = Buffer.byteLength(fullPrompt, "utf8");
+      if (promptBytes > AGY_MAX_PROMPT_BYTES) {
+        throw new Error(
+          `prompt too large for agy: ${promptBytes} bytes, and agy silently truncates past ` +
+            `${AGY_MAX_PROMPT_BYTES}. Use --backend codex, or review a smaller diff.`,
+        );
+      }
       const backendCap = printTimeoutMs(promptOpts);
       const { timeoutMs, expired } = remainingFromDeadline(promptOpts.deadline, backendCap);
       if (expired) {
@@ -957,14 +978,17 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
 
       const startedAt = Date.now();
       const bin = agyBinary();
+      const viaStdin = promptNeedsStdin(fullPrompt);
       const proc = spawnCli(bin, args, {
-        // stdin from /dev/null: older agy builds blocked on piped stdin.
-        stdio: ["ignore", "pipe", "pipe"],
+        // Unless it carries the prompt, stdin is /dev/null: older agy builds
+        // blocked on piped stdin.
+        stdio: [viaStdin ? "pipe" : "ignore", "pipe", "pipe"],
         cwd: directory,
         env: { ...process.env },
         shell: needsWindowsShell(bin),
       });
       const entry = tracker.track(sessionId ?? null, proc);
+      if (viaStdin) writePromptToStdin(proc, fullPrompt);
       let stdout = "";
       let stderr = "";
       let stdoutBuffer = "";

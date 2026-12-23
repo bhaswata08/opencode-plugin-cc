@@ -18,7 +18,10 @@
 //   - A write seat with a deny floor (see readDenyFloor) runs with
 //     --dangerously-bypass-approvals-and-sandbox instead of -s / sandbox_mode;
 //     both `exec` and `exec resume` accept it (verified on 0.177.4).
-//   - stdin MUST be ignored (/dev/null), or codex blocks reading stdin.
+//   - stdin MUST be ignored (/dev/null) when the prompt is in argv, or codex
+//     blocks reading it. A prompt too big for argv is passed as `-` and
+//     written to stdin instead. codex itself rejects input over 1048576
+//     characters (verified on 0.177.4).
 //   - Exit code stays 0 even when a turn fails; failure is signalled in JSONL
 //     via `turn.failed` or a top-level `error` event with no later `turn.completed`.
 //   - `codex debug models` prints JSON `{"models":[{slug, display_name, visibility, ...}]}`.
@@ -35,6 +38,8 @@ import {
   resolveMaxIdleExtensions,
   remainingFromDeadline,
   spawnCli,
+  promptNeedsStdin,
+  writePromptToStdin,
   tailLines,
   countChildren,
   killWithEscalation,
@@ -193,6 +198,7 @@ export function buildCodexPrompt(promptText, opts = {}) {
 /**
  * Build argv for `codex exec` (new session) or `codex exec resume` (existing session).
  * Never passes `--ephemeral` so sessions persist for resume.
+ * A prompt too big for argv becomes `-`; the caller writes it to stdin.
  * @param {string} promptText
  * @param {object} [opts]
  * @param {string} [opts.directory]
@@ -208,6 +214,7 @@ export function buildCodexPrompt(promptText, opts = {}) {
  * @returns {string[]}
  */
 export function buildExecArgs(promptText, opts = {}) {
+  const promptArg = promptNeedsStdin(promptText) ? "-" : promptText;
   const model = opts.model ?? defaultModel();
   const rawEffort = opts.effort ?? defaultEffort();
   const effort = VALID_EFFORTS.has(rawEffort) ? rawEffort : undefined;
@@ -231,7 +238,7 @@ export function buildExecArgs(promptText, opts = {}) {
     if (model) args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
     args.push("--skip-git-repo-check");
-    args.push("--", sessionId, promptText);
+    args.push("--", sessionId, promptArg);
     return args;
   }
 
@@ -241,7 +248,7 @@ export function buildExecArgs(promptText, opts = {}) {
   if (model) args.push("-m", model);
   if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
   args.push("--skip-git-repo-check");
-  args.push("--", promptText);
+  args.push("--", promptArg);
   return args;
 }
 
@@ -688,15 +695,17 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       });
 
       const bin = codexBinary();
+      const viaStdin = promptNeedsStdin(fullPrompt);
       const proc = spawnCli(bin, args, {
-        // stdin MUST be closed/ignored, or codex prints "Reading additional
-        // input from stdin..." and waits.
-        stdio: ["ignore", "pipe", "pipe"],
+        // Unless it carries the prompt, stdin MUST be closed/ignored, or codex
+        // prints "Reading additional input from stdin..." and waits.
+        stdio: [viaStdin ? "pipe" : "ignore", "pipe", "pipe"],
         cwd: directory,
         env: { ...process.env },
         shell: needsWindowsShell(bin),
       });
       const entry = tracker.track(sessionId ?? null, proc);
+      if (viaStdin) writePromptToStdin(proc, fullPrompt);
       let stdout = "";
       let stderr = "";
       let stdoutBuffer = "";
