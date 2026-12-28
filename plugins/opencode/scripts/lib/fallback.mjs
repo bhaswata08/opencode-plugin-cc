@@ -32,10 +32,10 @@ export const FALLBACKS = {
   // none of coder.md's model, variant, temperature, or system prompt. It is mapped
   // here only so a dispatch that reached build anyway still falls back somewhere
   // sane. Do not treat build and coder as interchangeable.
-  build: { backend: "agy", model: "gemini-4-hydrogen-high" },
+  build: { backend: "agy", model: "gemini-helium-high" },
 
-  reviewer: { backend: "agy", model: "gemini-4-hydrogen-xhigh" },
-  adversary: { backend: "agy", model: "gemini-4-hydrogen-xhigh" },
+  reviewer: { backend: "agy", model: "gemini-helium-xhigh" },
+  adversary: { backend: "agy", model: "gemini-helium-xhigh" },
 };
 
 /**
@@ -44,13 +44,13 @@ export const FALLBACKS = {
  * coder turns stay on agy. Each fallback crosses providers, and all default
  * routes avoid metered billing.
  *
- * agy pins Hydrogen because the account's Google plan includes no other
- * Gemini 4 model: Neon and Carbon need a paid Google AI Pro or Ultra plan, and
+ * agy pins Helium, the current default on the account's Google plan. Hydrogen is
+ * deprecated. Neon and Carbon need a paid Google AI Pro or Ultra plan, and
  * `--model` rejects them as unknown. agy encodes effort in the model id, so
  * agy routes never set `effort`; codex takes it separately.
  */
 export const SEAT_DEFAULTS = {
-  coder: { backend: "agy", model: "gemini-4-hydrogen-high" },
+  coder: { backend: "agy", model: "gemini-helium-high" },
   reviewer: { backend: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
   adversary: { backend: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
 };

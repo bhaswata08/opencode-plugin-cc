@@ -49,12 +49,12 @@ after(() => {
 test("every seat the user configured has a fallback", () => {
   assert.deepEqual(FALLBACKS.coder, { backend: "codex", model: "gpt-6.2-sol", effort: "high" });
   for (const seat of ["reviewer", "adversary"]) {
-    assert.deepEqual(FALLBACKS[seat], { backend: "agy", model: "gemini-4-hydrogen-xhigh" });
+    assert.deepEqual(FALLBACKS[seat], { backend: "agy", model: "gemini-helium-xhigh" });
   }
 });
 
 test("build keeps its own agy fallback, independent of coder's", () => {
-  assert.deepEqual(FALLBACKS.build, { backend: "agy", model: "gemini-4-hydrogen-high" });
+  assert.deepEqual(FALLBACKS.build, { backend: "agy", model: "gemini-helium-high" });
   assert.notDeepEqual(resolveFallback("build"), resolveFallback("coder"));
 });
 
@@ -64,8 +64,8 @@ test("resolveFallback is case-insensitive and safe on unknown seats", () => {
   assert.equal(resolveFallback(undefined), null);
 });
 
-test("coder's primary seat default is agy, gemini-4-hydrogen-high", () => {
-  assert.deepEqual(SEAT_DEFAULTS.coder, { backend: "agy", model: "gemini-4-hydrogen-high" });
+test("coder's primary seat default is agy, gemini-helium-high", () => {
+  assert.deepEqual(SEAT_DEFAULTS.coder, { backend: "agy", model: "gemini-helium-high" });
   assert.equal(resolveSeatDefault("coder"), SEAT_DEFAULTS.coder);
   assert.equal(resolveSeatDefault("build"), null, "build is not the coder seat");
 });
@@ -236,7 +236,7 @@ test("a reviewer usage limit retries on agy without carrying over Codex effort",
   assert.equal(out.usedFallback, true);
   assert.deepEqual(seen, [
     { agent: "reviewer", backend: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
-    { agent: "reviewer", backend: "agy", model: "gemini-4-hydrogen-xhigh", effort: undefined },
+    { agent: "reviewer", backend: "agy", model: "gemini-helium-xhigh", effort: undefined },
   ]);
 });
 
@@ -292,7 +292,7 @@ test("a transport failure re-resolves transport and mints fresh session on fallb
     sessions[1].session.id,
     "retry must run against the freshly minted fallback session, not the primary session",
   );
-  assert.equal(attempts[1].model, "gemini-4-hydrogen-high");
+  assert.equal(attempts[1].model, "gemini-helium-high");
 });
 
 
@@ -856,12 +856,12 @@ test("stalled stream error triggers runWithFallback to retry on agy", async () =
 test("a fallback onto the target the primary just exhausted is refused", async () => {
   const attempts = [];
   const err = new Error("agy run ERROR: Individual quota reached. Resets in 12h.");
-  process.env.AGY_MODEL = "gemini-4-hydrogen-high";
+  process.env.AGY_MODEL = "gemini-helium-high";
   try {
     await assert.rejects(
       runWithFallback({
         agent: "build",
-        model: "gemini-4-hydrogen-high",
+        model: "gemini-helium-high",
         backend: "agy",
         attempt: async (opts) => {
           attempts.push(opts.backend);
@@ -879,11 +879,11 @@ test("a fallback onto the target the primary just exhausted is refused", async (
 
 test("a socket failure on the same target still gets its one retry", async () => {
   const attempts = [];
-  process.env.AGY_MODEL = "gemini-4-hydrogen-high";
+  process.env.AGY_MODEL = "gemini-helium-high";
   try {
     await runWithFallback({
       agent: "build",
-      model: "gemini-4-hydrogen-high",
+      model: "gemini-helium-high",
       backend: "agy",
       attempt: async (opts) => {
         attempts.push(opts.backend);
