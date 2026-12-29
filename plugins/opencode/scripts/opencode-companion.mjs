@@ -10,7 +10,7 @@ import fs from "node:fs";
 
 import { parseArgs, extractTaskText } from "./lib/args.mjs";
 import { spawnDetached, runCommand, getProcessStartTime, verifyProcessIdentity, collectDescendants, terminateProcessTree } from "./lib/process.mjs";
-import { isServerRunning, ensureServer, createClient, connect, resolveBackendName, validateBackend, effectiveSessionId, isBackendInstalled, getBackendVersion, isCliBackend, backendLabel } from "./lib/backend.mjs";
+import { isServerRunning, ensureServer, createClient, connect, resolveBackendName, validateBackend, effectiveSessionId, recordModel, isBackendInstalled, getBackendVersion, isCliBackend, backendLabel } from "./lib/backend.mjs";
 import { resolveWorkspace } from "./lib/workspace.mjs";
 import { loadState, updateState, upsertJob, generateJobId, jobDataPath, jobLogPath, jobPromptPath, listActiveJobs, hasWorkspaceState, stateRoot, withAdmissionLock } from "./lib/state.mjs";
 import { buildStatusSnapshot, resolveResultJob, resolveCancelableJob, enrichJob, matchJobReference } from "./lib/job-control.mjs";
@@ -177,6 +177,7 @@ async function handleReview(argv) {
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
+          recordModel(workspace, job.id, sel);
           const client = ctx?.client ?? activeClient;
           const session = ctx?.session ?? { id: activeSessionId };
           const response = await client.sendPrompt(session.id, prompt, {
@@ -270,6 +271,7 @@ async function handleAdversarialReview(argv) {
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
+          recordModel(workspace, job.id, sel);
           const client = ctx?.client ?? activeClient;
           const session = ctx?.session ?? { id: activeSessionId };
           const response = await client.sendPrompt(session.id, prompt, {
@@ -848,6 +850,7 @@ async function handleTask(argv) {
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
+          recordModel(workspace, job.id, sel);
           const client = ctx?.client ?? activeClient;
           const session = ctx?.session ?? { id: activeSessionId };
           const response = await client.sendPrompt(session.id, prompt, {
@@ -1012,6 +1015,7 @@ async function handleTaskWorker(argv) {
         log,
         connect: connectSession,
         attempt: async (sel, ctx) => {
+          recordModel(workspace, jobId, sel);
           const client = ctx?.client ?? activeClient;
           const session = ctx?.session ?? { id: activeSessionId };
           const response = await client.sendPrompt(session.id, prompt, {

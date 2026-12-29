@@ -65,6 +65,25 @@ function defaultModel() {
   return process.env.CODEX_MODEL || undefined;
 }
 
+/**
+ * Model a codex run will use: the -m value, else the top-level `model` key in
+ * config.toml, which codex applies as written.
+ * @param {string} [model]
+ * @returns {string|undefined}
+ */
+export function effectiveModel(model) {
+  const passed = model ?? defaultModel();
+  if (passed) return passed;
+  try {
+    const config = fs.readFileSync(path.join(codexHome(), "config.toml"), "utf8");
+    // Top-level keys end at the first table header.
+    const topLevel = config.split(/^\s*\[/m)[0];
+    return topLevel.match(/^\s*model\s*=\s*(["'])(.+?)\1/m)?.[2];
+  } catch {
+    return undefined;
+  }
+}
+
 const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 function defaultEffort() {

@@ -1294,6 +1294,32 @@ describe("handler-level: agy task persists the learned session id", () => {
     // no-op) and only this test would catch it.
     assert.equal(job.opencodeSessionId, "fresh-conv-123");
   });
+
+  it("records the model each task ran on", () => {
+    const run = (args, env) => {
+      execFileSync(process.execPath, [COMPANION_SCRIPT, "task", "--write", ...args, "do something simple"], {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          HOME: fakeHome,
+          CLAUDE_PLUGIN_DATA: dataDir,
+          OPENCODE_COMPANION_SESSION_ID: "handler-test-session",
+          AGY_FAKE_LOG: path.join(tmpDir, "agy-args.log"),
+          AGY_MODEL: "",
+          ...env,
+        },
+        encoding: "utf8",
+      });
+      setEnv({ CLAUDE_PLUGIN_DATA: dataDir });
+      const { jobs } = loadState(workDir);
+      return jobs.reduce((a, b) => (a.createdAt > b.createdAt ? a : b)).model;
+    };
+    assert.equal(run(["--backend", "agy"], { AGY_MODEL: "env-model" }), "env-model");
+    assert.equal(run(["--backend", "agy", "--model", "flag-model"], { AGY_MODEL: "env-model" }), "flag-model");
+    // agy picks from its own settings here, and does not report the result.
+    assert.equal(run(["--backend", "agy"], {}), null);
+  });
 });
 
 describe("agy process wait and grandchild pipe inheritance", () => {

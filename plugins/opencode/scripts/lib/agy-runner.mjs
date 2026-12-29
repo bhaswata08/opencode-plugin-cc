@@ -159,6 +159,17 @@ function defaultModel() {
   return process.env.AGY_MODEL || undefined;
 }
 
+/**
+ * Model an agy run will use, when it is known. Without a --model, agy reads
+ * `model` from its own settings.json and may resolve that label to a different
+ * model, and its stream does not say which. That case is reported as unknown.
+ * @param {string} [model]
+ * @returns {string|undefined}
+ */
+export function effectiveModel(model) {
+  return model ?? defaultModel();
+}
+
 function defaultEffort() {
   const e = process.env.AGY_EFFORT;
   return e === "low" || e === "medium" || e === "high" ? e : undefined;

@@ -41,6 +41,30 @@ export function backendLabel(name) {
 }
 
 /**
+ * Model a prompt on `backend` will run on, or undefined when only the backend
+ * itself knows (an opencode agent file, agy's settings).
+ * @param {string} backend
+ * @param {string} [model] - explicit model for this prompt
+ * @returns {string|undefined}
+ */
+export function effectiveModel(backend, model) {
+  if (backend === "agy") return agy.effectiveModel(model);
+  if (backend === "codex") return codex.effectiveModel(model);
+  return model;
+}
+
+/**
+ * Record the model an attempt runs on. Called per attempt, so a fallback
+ * replaces the primary's model; null means the backend picks its own.
+ * @param {string} workspace
+ * @param {string} jobId
+ * @param {{backend?: string, model?: string}} sel
+ */
+export function recordModel(workspace, jobId, sel) {
+  upsertJob(workspace, { id: jobId, model: effectiveModel(sel.backend, sel.model) ?? null });
+}
+
+/**
  * Resolve the active backend name. Throws on unknown values so a typo
  * fails fast instead of silently running the wrong backend mid-A/B test.
  * @param {string} [override]
