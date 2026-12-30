@@ -169,7 +169,7 @@ comes back.
 | `AGY_MODEL` | (unset) | Default agy model override (per-call `--model` wins) |
 | `AGY_PRINT_TIMEOUT_MS` | (opencode prompt cap) | `agy --print` absolute cap / loose backstop (falls back to `OPENCODE_PROMPT_TIMEOUT_MS`, default 14400000) |
 | `AGY_IDLE_TIMEOUT_MS` | `600000` | agy idle watchdog — no stream activity for this long → abort (falls back to `OPENCODE_IDLE_TIMEOUT_MS`) |
-| `AGY_MAX_IDLE_EXTENSIONS` | `2` | agy idle watchdog extensions granted when descendant processes are alive (falls back to `OPENCODE_MAX_IDLE_EXTENSIONS`) |
+| `AGY_MAX_IDLE_EXTENSIONS` | `2` | agy idle watchdog extensions granted when descendant processes are alive (falls back to `OPENCODE_MAX_IDLE_EXTENSIONS`). A `--write` task killed after these with a command still running is resumed once in the same conversation |
 | `CODEX_BINARY` | `codex` | codex binary override |
 | `CODEX_MODEL` | (unset) | Default codex model override (per-call `--model` wins) |
 | `CODEX_EFFORT` | (unset) | Default codex reasoning effort (`low\|medium\|high\|xhigh\|max`) |

@@ -25,6 +25,7 @@ import { getCapability, readAgySettings } from "./lib/agy-runner.mjs";
 import { getCapability as getCodexCapability } from "./lib/codex-runner.mjs";
 import { resolveJobTimeoutMs, installWorkerTerminationHandlers } from "./lib/cli-process.mjs";
 import { runWithFallback, resolveSeatDefault, resolveCommandRoute, resolveFallback } from "./lib/fallback.mjs";
+import { sendWithIdleResume } from "./lib/idle-resume.mjs";
 import { shouldRunLoop, runReviewLoop, renderLoopOutcome } from "./lib/review-loop.mjs";
 
 const PLUGIN_ROOT = process.env.CLAUDE_PLUGIN_ROOT || path.resolve(import.meta.dirname, "..");
@@ -530,14 +531,14 @@ async function maybeRunReviewLoop({
             `the fix round cannot move the coder's ${coderRoute.backend} session to ${sel.backend}`,
           );
         }
-        const response = await coderClient.sendPrompt(coderSessionId, prompt, {
+        const response = await sendWithIdleResume(coderClient, coderSessionId, prompt, {
           agent: sel.agent,
           model: sel.model,
           effort: sel.effort,
           write: true,
           deadline,
           onProgress: (line) => log(line),
-        });
+        }, { log });
         const t = extractResponseText(response);
         return { text: t, value: t };
       },
@@ -569,6 +570,11 @@ async function maybeRunReviewLoop({
   });
 
   return { summary: renderLoopOutcome(loop), loop };
+}
+
+/** The command that continues this task by hand, for error messages. */
+function taskResumeHint(agentName, isWrite) {
+  return `opencode-companion.mjs task --resume-last --agent ${agentName}${isWrite ? " --write" : ""} "<follow-up>"`;
 }
 
 async function handleTask(argv) {
@@ -853,13 +859,20 @@ async function handleTask(argv) {
           recordModel(workspace, job.id, sel);
           const client = ctx?.client ?? activeClient;
           const session = ctx?.session ?? { id: activeSessionId };
-          const response = await client.sendPrompt(session.id, prompt, {
+          const response = await sendWithIdleResume(client, session.id, prompt, {
             agent: sel.agent,
             model: sel.model,
             effort: sel.effort,
             write: isWrite,
             deadline,
             onProgress: (line) => log(line),
+            resumeHint: taskResumeHint(agentName, isWrite),
+          }, {
+            log,
+            onResume: (id) => {
+              activeSessionId = id;
+              upsertJob(workspace, { id: job.id, opencodeSessionId: id, sessionBackend: "agy" });
+            },
           });
           // Agy backend: learn the real conversation_id (createSession is a
           // no-op there). No-op for opencode.
@@ -1018,13 +1031,20 @@ async function handleTaskWorker(argv) {
           recordModel(workspace, jobId, sel);
           const client = ctx?.client ?? activeClient;
           const session = ctx?.session ?? { id: activeSessionId };
-          const response = await client.sendPrompt(session.id, prompt, {
+          const response = await sendWithIdleResume(client, session.id, prompt, {
             agent: sel.agent,
             model: sel.model,
             effort: sel.effort,
             write: isWrite,
             deadline,
             onProgress: (line) => log(line),
+            resumeHint: taskResumeHint(agentName, isWrite),
+          }, {
+            log,
+            onResume: (id) => {
+              activeSessionId = id;
+              upsertJob(workspace, { id: jobId, opencodeSessionId: id, sessionBackend: "agy" });
+            },
           });
           // Agy backend: learn the real conversation_id (createSession is a
           // no-op there). No-op for opencode.
@@ -1095,13 +1115,16 @@ async function handleTaskResumeCandidate(argv) {
 
   const lastTask = state.jobs
     ?.filter((j) => j.type === "task" && j.opencodeSessionId)
-    ?.filter((j) => j.status === "completed" || j.status === "running")
+    // A failed run with a session id (an idle kill, say) is resumable too, and
+    // --resume-last already accepts it.
+    ?.filter((j) => ["completed", "running", "failed"].includes(j.status))
     ?.filter((j) => !sessionId || j.sessionId === sessionId)
     ?.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))?.[0];
 
   const result = {
     available: !!lastTask,
     jobId: lastTask?.id ?? null,
+    status: lastTask?.status ?? null,
     opencodeSessionId: lastTask?.opencodeSessionId ?? null,
     backend: lastTask ? (lastTask.sessionBackend ?? lastTask.backend ?? "opencode") : null,
   };

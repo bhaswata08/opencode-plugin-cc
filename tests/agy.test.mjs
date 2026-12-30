@@ -25,6 +25,7 @@ import {
   sandboxDecision,
   binaryUsesNixStore,
   AGY_TOOL_POLICY,
+  AGY_BACKGROUND_RULE,
   AGY_SCOPED_ALLOWLIST,
   AGY_ALLOWLIST_DOC,
   createClient,
@@ -832,6 +833,17 @@ describe("agy client against fake binary", () => {
     assert.ok(events.some((e) => e.includes("tool: run_command (git status)")));
     assert.ok(events.some((e) => e.includes("tool: run_command completed (0.05s)")));
     assert.ok(events.some((e) => e.includes("agent responding")));
+  });
+
+  it("sendPrompt sends the background-command rule on fresh and resumed write runs only", async () => {
+    const client = createClient({ directory: "/tmp" });
+    const count = () => loggedArgs().split(AGY_BACKGROUND_RULE).length - 1;
+    await client.sendPrompt(null, "look", { write: false });
+    assert.equal(count(), 0);
+    await client.sendPrompt(null, "edit", { write: true });
+    assert.equal(count(), 1);
+    await client.sendPrompt("conv-resume-7", "edit more", { write: true });
+    assert.equal(count(), 2);
   });
 
   it("sendPrompt resumes via --conversation when a session id is given", async () => {
@@ -1676,6 +1688,20 @@ describe("buildAgyPrompt", () => {
   it("is idempotent, so a fallback retry does not stack the seat prompt", () => {
     const once = buildAgyPrompt("Fix the parser.", { agent: "coder" });
     assert.equal(buildAgyPrompt(once, { agent: "coder" }), once);
+  });
+
+  it("adds the background-command rule once to write runs, after the tool policy", () => {
+    const opts = { agent: "coder", directory: "/work/repo", write: true };
+    const full = buildAgyPrompt("Fix the parser.", opts);
+    assert.equal(full.split(AGY_BACKGROUND_RULE).length - 1, 1);
+    assert.ok(full.indexOf(AGY_TOOL_POLICY) < full.indexOf(AGY_BACKGROUND_RULE));
+    assert.equal(buildAgyPrompt(full, opts), full);
+  });
+
+  it("leaves the background-command rule out of read-only runs", () => {
+    for (const write of [false, undefined]) {
+      assert.ok(!buildAgyPrompt("Look.", { agent: "coder", write }).includes(AGY_BACKGROUND_RULE));
+    }
   });
 });
 

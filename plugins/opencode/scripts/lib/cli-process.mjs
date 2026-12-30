@@ -446,7 +446,7 @@ export function runCliBinary(bin, args, { timeoutMs = 15_000 } = {}) {
  * Watch a long-running CLI child for stream inactivity, granting bounded
  * extensions while descendant child processes are alive.
  * @param {import("node:child_process").ChildProcess} proc
- * @param {{ idleTimeout?: number, maxExtensions?: number, label?: string, onProgress?: ((msg: string) => void)|null, onIdleKill?: (() => void)|null }} [opts]
+ * @param {{ idleTimeout?: number, maxExtensions?: number, label?: string, onProgress?: ((msg: string) => void)|null, onIdleKill?: ((info: {silentMs: number, extensionsUsed: number}) => void)|null }} [opts]
  */
 export function createIdleWatchdog(proc, {
   idleTimeout = 0,
@@ -456,6 +456,8 @@ export function createIdleWatchdog(proc, {
   onIdleKill = null,
 } = {}) {
   let lastActivity = Date.now();
+  // Unlike lastActivity, not moved by an extension: when output last arrived.
+  let lastOutput = lastActivity;
   let idleExtensionsUsed = 0;
   let idleTimer = null;
   let stopped = false;
@@ -485,7 +487,12 @@ export function createIdleWatchdog(proc, {
       idleTimer.unref?.();
     } else {
       stopped = true;
-      try { onIdleKill?.(); } catch {}
+      try {
+        onIdleKill?.({
+          silentMs: now - lastOutput,
+          extensionsUsed: idleExtensionsUsed,
+        });
+      } catch {}
       killWithEscalation(proc);
     }
   }
@@ -497,13 +504,13 @@ export function createIdleWatchdog(proc, {
 
   return {
     touchStdout() {
-      lastActivity = Date.now();
+      lastActivity = lastOutput = Date.now();
       // Extensions are per quiet stretch, not per run: a long job may run
       // many slow commands, and each one gets the full allowance.
       idleExtensionsUsed = 0;
     },
     touchStderr() {
-      lastActivity = Date.now();
+      lastActivity = lastOutput = Date.now();
     },
     stop() {
       stopped = true;

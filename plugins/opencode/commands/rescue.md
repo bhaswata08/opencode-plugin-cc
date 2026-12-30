@@ -27,6 +27,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/opencode-companion.mjs" task-resume-candidat
 ```
 
 - If that helper reports `available: true`, use `AskUserQuestion` exactly once to ask whether to continue the current OpenCode session or start a new one.
+- If it also reports `status: "failed"`, say in the question that the last run failed or was killed partway and may have left uncommitted edits.
 - The two choices must be:
   - `Continue current OpenCode session`
   - `Start a new OpenCode session`

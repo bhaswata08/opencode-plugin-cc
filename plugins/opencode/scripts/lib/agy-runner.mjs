@@ -213,6 +213,19 @@ export const AGY_TOOL_POLICY = [
   "and note the denial briefly in your final summary.",
 ].join(" ");
 
+// Added to write runs only, so the agent keeps working its turn instead of
+// ending it while a command it backgrounded is still running. This does NOT
+// feed the idle watchdog: agy 1.6.2 emits stream-json steps in order, so a
+// backgrounded run_command holds back every later event, polls included, until
+// it finishes. The last sentence is needed because AGY_TOOL_POLICY forbids
+// chaining.
+export const AGY_BACKGROUND_RULE = [
+  "Never end your turn or go idle while a command runs in the background.",
+  "Send its output to a log file, then keep checking that log with short foreground commands",
+  "(for example `sleep 80; tail -3 <log>`) until the command has finished.",
+  "That polling command is the one exception to the no-chaining rule above.",
+].join(" ");
+
 /**
  * Workspace-root instruction (P0 fix): headless agy has no working-directory
  * concept, so a relative path in a file read/write/edit lands in agy's own
@@ -254,7 +267,7 @@ export function withAgyPolicy(promptText, directory) {
 
 /**
  * Assemble the full prompt for an agy run: the seat system prompt, the task,
- * then the tool policy.
+ * then the tool policy, then (write runs only) AGY_BACKGROUND_RULE.
  *
  * agy has no agent files. agentToMode() turns a seat name into a --mode and
  * discards the rest, so without this the coder seat runs with none of
@@ -264,11 +277,13 @@ export function withAgyPolicy(promptText, directory) {
  * the prompt can.
  *
  * @param {string} promptText
- * @param {{agent?: string, directory?: string}} [opts]
+ * @param {{agent?: string, directory?: string, write?: boolean}} [opts]
  * @returns {string}
  */
 export function buildAgyPrompt(promptText, opts = {}) {
-  return withAgyPolicy(withSeatPrompt(promptText, opts.agent), opts.directory);
+  const full = withAgyPolicy(withSeatPrompt(promptText, opts.agent), opts.directory);
+  if (!opts.write || full.includes(AGY_BACKGROUND_RULE)) return full;
+  return `${full}\n\n${AGY_BACKGROUND_RULE}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -879,10 +894,25 @@ function toFailure(data, stderrText, learnedCid) {
   return err;
 }
 
-export function makeTimeoutError({ type, durationMs, stderr = "", conversationId = null }) {
+/**
+ * For IDLE_TIMEOUT, durationMs is the configured window while silentMs is how
+ * long the run was really silent, extensions included. oco-tui parses the
+ * single word after "killed after", so keep that a bare duration.
+ */
+export function makeTimeoutError({
+  type,
+  durationMs,
+  stderr = "",
+  conversationId = null,
+  silentMs = durationMs,
+  extensionsUsed = 0,
+  maxExtensions = 0,
+  resumeHint,
+}) {
   let msg;
   if (type === "IDLE_TIMEOUT") {
-    msg = `agy run killed after ${formatTimeoutDuration(durationMs)} with no stream activity (AGY_IDLE_TIMEOUT_MS=${durationMs})`;
+    const extensions = maxExtensions > 0 ? `, ${extensionsUsed} of ${maxExtensions} idle extensions used` : "";
+    msg = `agy run killed after ${formatTimeoutDuration(silentMs)} with no stream activity (AGY_IDLE_TIMEOUT_MS=${durationMs}${extensions})`;
   } else if (type === "JOB_TIMEOUT") {
     msg = `agy run skipped: whole-job deadline exceeded (${formatTimeoutDuration(durationMs)})`;
   } else {
@@ -890,6 +920,7 @@ export function makeTimeoutError({ type, durationMs, stderr = "", conversationId
   }
   if (conversationId) {
     msg += ` [conversation ${conversationId}]`;
+    if (type === "IDLE_TIMEOUT" && resumeHint) msg += ` [resume: ${resumeHint}]`;
   }
   if (stderr && stderr.trim()) {
     msg += ` [stderr: ${tailLines(stderr, 5).slice(0, 500)}]`;
@@ -955,6 +986,7 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       const fullPrompt = buildAgyPrompt(promptText, {
         agent: promptOpts.agent,
         directory,
+        write: promptOpts.write ?? promptOpts.isWrite,
       });
       const promptBytes = Buffer.byteLength(fullPrompt, "utf8");
       if (promptBytes > AGY_MAX_PROMPT_BYTES) {
@@ -1006,6 +1038,8 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       let learnedConversationId = sessionId ?? null;
       let sandboxOutcome = null;
       const seenSteps = new Set();
+      // run_command steps started but not finished.
+      const openCommands = new Set();
       const progressCb = promptOpts.onProgress ?? promptOpts.log ?? defaultOnProgress;
       if (progressCb) {
         try {
@@ -1016,13 +1050,15 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
       }
 
       let killedBy = null;
+      let idleKill = null;
       const watchdog = createIdleWatchdog(proc, {
         idleTimeout,
         maxExtensions,
         label: "agy",
         onProgress: progressCb,
-        onIdleKill: () => {
+        onIdleKill: (info) => {
           killedBy = "IDLE_TIMEOUT";
+          idleKill = info;
         },
       });
 
@@ -1046,6 +1082,11 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
               learnedConversationId = evt.init.conversation_id;
             } else if (evt?.result?.conversation_id && !learnedConversationId) {
               learnedConversationId = evt.result.conversation_id;
+            }
+            const step = evt?.step_update;
+            if (step?.tool_name === "run_command") {
+              if (step.state === "ACTIVE") openCommands.add(step.step_index);
+              else openCommands.delete(step.step_index);
             }
             if (typeof evt?.init?.sandbox === "boolean") sandboxOutcome = evt.init.sandbox;
             else if (typeof evt?.sandbox === "boolean") sandboxOutcome = evt.sandbox;
@@ -1142,12 +1183,21 @@ export function createClient(baseUrlOrOpts, maybeOpts) {
 
       if (killedBy) {
         const durationMs = killedBy === "IDLE_TIMEOUT" ? idleTimeout : timeoutMs;
-        throw makeTimeoutError({
+        const err = makeTimeoutError({
           type: killedBy,
           durationMs,
           stderr,
           conversationId: learnedConversationId,
+          ...(idleKill ? { ...idleKill, maxExtensions } : {}),
+          resumeHint: promptOpts.resumeHint,
         });
+        // Was a command still running? Read by idle-resume.mjs. Live children
+        // do not answer that: agy keeps helper processes of its own.
+        err.backgroundCommand = Boolean(
+          idleKill &&
+            (openCommands.size > 0 || /waiting up to .* background task/i.test(stderr)),
+        );
+        throw err;
       }
 
       if (exitCode !== 0 && !stdout.trim()) {
